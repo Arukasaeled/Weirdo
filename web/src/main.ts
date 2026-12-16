@@ -19,7 +19,7 @@ const resumingSessions=new Set<string>();
 const workspaceInfo=new Map<string,WorkspaceInfo>();
 const workspaceInspections=new Map<string,Promise<WorkspaceInfo>>();
 const workspaceInspectionErrors=new Map<string,string>();
-let state:AppState=restoreState(null),agents:AgentProfile[]=[],appVersion='0.2.1',homePath='',booted=false;
+let state:AppState=restoreState(null),agents:AgentProfile[]=[],appVersion='0.3.0',homePath='',booted=false;
 let fileMode=false,sidebarCollapsed=false,zoomPaneId:string|null=null,saveTimer:ReturnType<typeof setTimeout>|undefined;
 let inspectionId=0,renderScheduled=false;
 let maximized = false;

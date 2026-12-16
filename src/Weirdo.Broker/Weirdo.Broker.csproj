@@ -7,7 +7,7 @@
     <AssemblyName>Weirdo.Broker</AssemblyName>
     <RootNamespace>Weirdo.BrokerHost</RootNamespace>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>0.2.1</Version>
+    <Version>0.3.0</Version>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <PublishAot>true</PublishAot>

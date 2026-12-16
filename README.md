@@ -6,7 +6,7 @@
 
 面向 Windows 的 Agent 客户端。先描述任务，再按需关联目录、文件、网页或当前控件。原生 CLI 会话在后台运行，随时可以切回工作台。
 
-下文的任务首页、快速任务和对象引用属于当前开发版，尚未随 v0.2.1 安装包发布。
+任务首页、快速任务和对象引用自 v0.3.0 起提供。
 
 [下载 Windows 安装包](https://github.com/Arukasaeled/Weirdo/releases/latest) · [更新记录](CHANGELOG.md) · [验证记录](VALIDATION.md) · [性能测量](PERFORMANCE.md)
 
@@ -21,14 +21,14 @@
 
 ## 安装
 
-从 [v0.2.1 Release](https://github.com/Arukasaeled/Weirdo/releases/tag/v0.2.1) 下载 `Weirdo-0.2.1-win-x64-setup.exe`，运行后安装到当前用户的 `%LOCALAPPDATA%\Programs\Weirdo`。
+从 [v0.3.0 Release](https://github.com/Arukasaeled/Weirdo/releases/tag/v0.3.0) 下载 `Weirdo-0.3.0-win-x64-setup.exe`，运行后安装到当前用户的 `%LOCALAPPDATA%\Programs\Weirdo`。
 
 支持 Windows 10/11 x64。安装程序会检测系统 WebView2 Runtime，并在缺失时下载。运行 Weirdo 无需另外安装 .NET、Node.js 或 Rust。各 Agent 官方 CLI 需要预先安装并完成自己的登录或端点配置。
 
-安装包约 **4.43 MiB**，尚未签名。Release 同时提供 `SHA256SUMS.txt`，可使用 PowerShell 核对下载文件。
+安装包约 **4.94 MiB**，尚未签名。Release 同时提供 `SHA256SUMS.txt`，可使用 PowerShell 核对下载文件。
 
 ```powershell
-Get-FileHash .\Weirdo-0.2.1-win-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Weirdo-0.3.0-win-x64-setup.exe -Algorithm SHA256
 ```
 
 仓库和 Release 均为私有，下载时需要登录拥有访问权限的 GitHub 账号。
@@ -97,7 +97,7 @@ pwsh -File scripts/build.ps1
 | `tests/` | ConPTY、服务与后台集成检查 |
 | `scripts/` | 构建、诊断及性能测量 |
 
-0.2.1 已完成 **158 项检查**。测量条件和验证范围见 [VALIDATION.md](VALIDATION.md) 与 [PERFORMANCE.md](PERFORMANCE.md)。
+0.3.0 已完成前端 9 项、ConPTY 13 项、服务层 111 项及 NativeAOT Broker 38 项检查。测量条件和验证范围见 [VALIDATION.md](VALIDATION.md) 与 [PERFORMANCE.md](PERFORMANCE.md)。
 
 ## 数据与更新
 

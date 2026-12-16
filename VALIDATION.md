@@ -1,3 +1,17 @@
+# Weirdo 0.3.0 verification
+
+Verified on Windows on 2026-12-16 against the release source and the NativeAOT broker staged for the installer.
+
+## Automated checks
+
+- Frontend production build and 9 tests passed.
+- ConPTY 13 checks and services 111 checks passed.
+- The newly built NativeAOT broker passed 38 integration checks, including context dispatch, MCP grants, Source Map lookup, archive cleanup, native resume and launch-only prompts.
+- Tauri `cargo check` and the release desktop build succeeded using the local MSVC toolchain and Windows SDK 10.0.28000.0.
+- The unsigned NSIS artifact `Weirdo-0.3.0-win-x64-setup.exe` was produced with versioned 0.3.0 desktop and broker binaries. A portable release desktop launched with an isolated data directory and reported version 0.3.0; broker bootstrap and a real local file-reference RPC succeeded.
+
+These checks do not constitute a new end-to-end paid Agent task or an installed-upgrade acceptance test. Historical desktop evidence below applies to 0.2.1. NuGet reports a high-severity advisory for the locked Microsoft.DotNet.ILCompiler 10.0.11 dependency; this has not been suppressed or represented as fixed. The package is unsigned.
+
 # Weirdo 0.2.1 verification
 
 Verified on Windows on 2026-11-02. The installed application is a Tauri 2/Rust desktop with system WebView2 and a separate NativeAOT ConPTY broker. The supplied transparent logo is used in the interface and Windows icons.

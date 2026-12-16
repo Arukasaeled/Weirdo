@@ -1,6 +1,6 @@
 [package]
 name = "weirdo"
-version = "0.2.1"
+version = "0.3.0"
 description = "A native Windows terminal workbench for multiple Agents"
 edition = "2021"
 license = "MIT"
