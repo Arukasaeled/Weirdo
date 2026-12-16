@@ -1,8 +1,8 @@
-import '@xterm/xterm/css/xterm.css';
 import './style.css';
+import {TaskHome} from './tasks';
 import {call,isDesktop,on} from './bridge';
-import {findPane,moveTab,newPane,panes,removePane,restoreState,splitPane} from './layout';
-import {Terminals} from './terminal';
+import {discardSessions,findPane,moveTab,newPane,panes,pruneArchive,removePane,restoreState,splitPane} from './layout';
+import type {Terminals} from './terminal';
 import {FileTreePanel} from './file-tree';
 import {chooseWorkspace,type WorkspaceLocation} from './workspace-chooser';
 import {button,closeMenu,confirm,dialog,el,icon,input,labeledButton,menu,prompt,toast,type MenuItem} from './ui';
@@ -10,6 +10,9 @@ import type {AgentProfile,AppState,Bootstrap,Chunk,NativeSession,Pane,PaneNode,S
 
 const app=document.querySelector<HTMLDivElement>('#app')!;
 const monitorMode=new URLSearchParams(location.search).has('monitor');
+const quickMode=new URLSearchParams(location.search).has('quick');
+let taskMode=!monitorMode;
+let tasks:TaskHome;
 const sessions=new Map<string,SessionInfo>();
 const liveIds=new Set<string>();
 const resumingSessions=new Set<string>();
@@ -27,7 +30,19 @@ const sidebarContent=el('div','sidebar-content'),sidebarHeader=el('div','sidebar
 const shell=el('div','app-shell'),body=el('div','body');
 const error=(value:unknown)=>toast(value instanceof Error?value.message:String(value),true);
 const run=(action:()=>Promise<unknown>)=>{void action().catch(error);};
-const terminals=new Terminals(parking,error,text=>confirm('粘贴多行内容',`此终端未启用括号粘贴。换行可能立即执行命令，是否继续？\n\n${text.slice(0,600)}${text.length>600?'\n…':''}`,'粘贴'),onOutput);
+let terminals:Terminals|undefined,loadingTerminal=false,windowsBuild:number|undefined;
+
+async function loadTerminal(){
+  if(loadingTerminal)return;
+  loadingTerminal=true;
+  try{
+    const {Terminals}=await import('./terminal');
+    terminals=new Terminals(parking,error,text=>confirm('粘贴多行内容',`此终端未启用括号粘贴。换行可能立即执行命令，是否继续？\n\n${text.slice(0,600)}${text.length>600?'\n…':''}`,'粘贴'),onOutput);
+    terminals.configureWindows(windowsBuild);
+    terminals.configure(state.theme,state.fontSize);
+    render();focusTerminal();
+  }finally{loadingTerminal=false;}
+}
 const fileTree=new FileTreePanel({
   canInsert:()=>Boolean(activeSession()?.running),
   insert:insertPath,
@@ -53,9 +68,13 @@ function workspaceKey(path:string){return path.replace(/\\/g,'/').replace(/\/+$/
 function panePath(pane:Pane,workspace:Workspace){return (pane.activeTabId?sessions.get(pane.activeTabId)?.cwd:undefined)||workspace.path;}
 function activity(session:SessionInfo){if(!liveIds.has(session.id))return {label:'待恢复',kind:'disconnected'};if(!session.running)return {label:session.exitCode==null?'已停止':`已退出 · ${session.exitCode}`,kind:session.exitCode?'failed':'exited'};if(session.lastOutputAt&&Date.now()-Date.parse(session.lastOutputAt)<2500)return {label:'有输出',kind:'output'};return {label:'运行中',kind:'running'};}
 function agentIcon(id:string){const node=el('span','agent-icon');const profile=agents.find(a=>a.id===id);const kind=profile?.kind||id;const filename=kind==='claude'||id==='claude'?'claudecode':kind==='codex'||id==='codex'?'codex':kind==='gemini'||id==='gemini'?'gemini':null;if(filename){const img=el('img');img.src=`/icons/${filename}.png`;img.alt='';node.append(img);}else node.append(icon('terminal'));return node;}
-function stateSnapshot():AppState{return {...state,sessionSnapshots:[...new Set(state.workspaces.flatMap(w=>panes(w.tree).flatMap(p=>p.tabs)))].flatMap(id=>sessions.has(id)?[sessions.get(id)!]:[])};}
+// Keep prompts, derived titles and object references in the encrypted broker archive.
+function snapshotSession({taskPrompt,anchorId,...session}:SessionInfo):SessionInfo {
+  return taskPrompt?{...session,title:'任务会话'}:session;
+}
+function stateSnapshot():AppState{return {...state,sessionSnapshots:[...new Set(state.workspaces.flatMap(w=>panes(w.tree).flatMap(p=>p.tabs)))].flatMap(id=>sessions.has(id)?[snapshotSession(sessions.get(id)!)]:[])};}
 function save(){
-  if(!booted||monitorMode)return;
+  if(!booted||monitorMode||quickMode)return;
   clearTimeout(saveTimer);
   saveTimer=setTimeout(()=>{
     saveTimer=undefined;
@@ -72,7 +91,7 @@ async function flushPendingSave(){
 function applyTheme(){
   document.documentElement.dataset.theme=state.theme;
   document.documentElement.style.setProperty('--sidebar-width',`${state.sidebarWidth}px`);
-  terminals.configure(state.theme,state.fontSize);
+  terminals?.configure(state.theme,state.fontSize);
   if(isDesktop)void call('window.theme',{theme:state.theme}).catch(error);
 }
 function scheduleRender(){if(renderScheduled)return;renderScheduled=true;requestAnimationFrame(()=>{renderScheduled=false;render();});}
@@ -127,12 +146,65 @@ function startupTitlebar():HTMLElement {
   return bar;
 }
 
+function placeSession(session:SessionInfo,place?:Pick<Workspace,'id'|'path'|'name'>){
+  const target={
+    id:session.workspaceId,path:place?.path||session.cwd,pinned:false,paneId:'',
+    name:session.workspaceId.startsWith('task-')?'临时空间':place?.name||baseName(session.cwd)
+  };
+  const {workspace,pane}=resolveDestination(target,session.id);
+  if(!pane.tabs.includes(session.id)){pane.tabs.push(session.id);pane.activeTabId ||= session.id;}
+  return {workspace,pane};
+}
+async function continueTask(session:SessionInfo){
+  if(quickMode){await call('window.show',{sessionId:session.id});return;}
+  if(!liveIds.has(session.id)){
+    const items=await call<SessionInfo[]>('session.list');
+    const latest=items.find(s=>s.id===session.id);
+    if(latest){mergeSession(latest);liveIds.add(latest.id);session=latest;}
+  }
+  const {workspace,pane}=placeSession(session);
+  if(!session.running&&session.nativeSessionId){
+    try{await resumeSession(session,workspace,pane);}
+    catch(cause){selectSession(workspace,pane,session.id);throw cause;}
+  }else selectSession(workspace,pane,session.id);
+}
+function setupTasks(){
+  tasks=new TaskHome({
+    agents:()=>agents,projects:()=>state.workspaces,
+    sessions:()=>[...sessions.values()].filter(s=>liveIds.has(s.id)||state.sessionSnapshots.some(i=>i.id===s.id)),
+    agentIcon,activity,open:continueTask,
+    started:(session,place)=>{
+      mergeSession(session);liveIds.add(session.id);
+      if(!quickMode){placeSession(session,place);save();}
+    },
+    settings:()=>quickMode?run(()=>call('window.show',{settings:true})):openSettings()
+  },quickMode);
+  if(quickMode){
+    app.className='quick-app';
+    const header=el('header','quick-header');
+    header.append(logoImage(),el('strong','','快速任务'),
+      labeledButton('工作台',()=>run(()=>call('window.show',{workbench:true})),'expand'),
+      button('隐藏 · Esc',()=>run(()=>call('window.hide')),'close','icon-button'));
+    bindTitlebar(header);app.replaceChildren(header,tasks.root);
+    run(()=>tasks.wake());
+  }
+}
+function showTasks(){taskMode=true;render();tasks.focus();}
+function showWorkbench(){
+  for(const s of sessions.values())if(liveIds.has(s.id))placeSession(s);
+  const workspace=activeWorkspace()||state.workspaces[0];
+  if(workspace)selectWorkspace(workspace.id);
+  else {taskMode=false;render();}
+}
 function setupShell(){
   const logo=el('div','brand');logo.append(logoImage(),el('strong','','Weirdo'),el('span','platform-tag','WINDOWS'));
-  const sidebarToggle=button('切换侧边栏',()=>{sidebarCollapsed=!sidebarCollapsed;shell.classList.toggle('sidebar-collapsed',sidebarCollapsed);terminals.fitAll();},'sidebar','icon-button');
+  const sidebarToggle=button('切换侧边栏',()=>{if(taskMode){showWorkbench();return;}sidebarCollapsed=!sidebarCollapsed;shell.classList.toggle('sidebar-collapsed',sidebarCollapsed);terminals?.fitAll();},'sidebar','icon-button');
   const search=labeledButton('搜索项目、终端、Agent…',openQuickOpen,'search','quick-open');search.append(el('kbd','','Ctrl P'));
-  const tools=el('div','toolbar-actions');tools.append(button('新窗口',()=>run(()=>call('window.new')),'plus','icon-button'),button('Agent 活动监视器',()=>run(()=>call('window.monitor')),'monitor','icon-button'),button('外观与 Agent 设置',openSettings,'settings','icon-button'));
-  topbar.append(logo,sidebarToggle,search,tools,windowControls());
+  const tools=el('div','toolbar-actions');tools.append(button('新窗口',()=>run(()=>call('window.new')),'plus','icon-button secondary-tool'),button('Agent 活动监视器',()=>run(()=>call('window.monitor')),'monitor','icon-button secondary-tool'),button('快速任务 · Ctrl Alt Space',()=>run(()=>call('window.quick')),'expand','icon-button'),button('外观与 Agent 设置',openSettings,'settings','icon-button'));
+  const home=labeledButton('任务',showTasks,'history','home-button');
+  const work=labeledButton('工作台',showWorkbench,'terminal','work-button');
+  sidebarToggle.classList.add('sidebar-toggle');
+  topbar.append(logo,sidebarToggle,home,work,search,tools,windowControls());
   bindTitlebar(topbar);
   sidebarHeader.append(el('span','section-label','工作区'),button('打开项目 · Ctrl Shift O',()=>run(()=>openWorkspace()),'plus','icon-button'));
   const workspaceToggle=labeledButton('项目',()=>{fileMode=false;renderSidebar();},'folder','footer-tab active');workspaceToggle.dataset.sidebarMode='projects';
@@ -140,14 +212,24 @@ function setupShell(){
   sidebarFooter.append(workspaceToggle,filesToggle,button('最近打开的项目',openRecent,'history','icon-button'));
   sidebar.append(sidebarHeader,sidebarContent,sidebarFooter);
   const splitter=el('div','sidebar-resizer');splitter.setAttribute('role','separator');splitter.setAttribute('aria-label','调整侧边栏宽度');splitter.setAttribute('aria-orientation','vertical');splitter.tabIndex=0;
-  splitter.addEventListener('pointerdown',event=>{event.preventDefault();splitter.setPointerCapture(event.pointerId);const move=(e:PointerEvent)=>{state.sidebarWidth=Math.max(190,Math.min(380,e.clientX));document.documentElement.style.setProperty('--sidebar-width',`${state.sidebarWidth}px`);terminals.fitAll();};const finish=()=>{splitter.removeEventListener('pointermove',move);save();};splitter.addEventListener('pointermove',move);splitter.addEventListener('pointerup',finish,{once:true});});
+  splitter.addEventListener('pointerdown',event=>{event.preventDefault();splitter.setPointerCapture(event.pointerId);const move=(e:PointerEvent)=>{state.sidebarWidth=Math.max(190,Math.min(380,e.clientX));document.documentElement.style.setProperty('--sidebar-width',`${state.sidebarWidth}px`);terminals?.fitAll();};const finish=()=>{splitter.removeEventListener('pointermove',move);save();};splitter.addEventListener('pointermove',move);splitter.addEventListener('pointerup',finish,{once:true});});
   splitter.addEventListener('keydown',event=>{if(event.key==='ArrowLeft'||event.key==='ArrowRight'){event.preventDefault();state.sidebarWidth=Math.max(190,Math.min(380,state.sidebarWidth+(event.key==='ArrowRight'?10:-10)));applyTheme();save();}});
   body.append(sidebar,splitter,content);shell.append(topbar,body,statusbar,parking);app.replaceChildren(shell);
-  new ResizeObserver(()=>requestAnimationFrame(()=>terminals.fitAll())).observe(content);
+  new ResizeObserver(()=>requestAnimationFrame(()=>terminals?.fitAll())).observe(content);
 }
 
 function render(){
   if(monitorMode){renderMonitor();return;}
+  if(quickMode){tasks.refresh();return;}
+  shell.classList.toggle('task-mode',taskMode);
+  if(taskMode){
+    if(tasks.root.parentElement!==content){terminals?.parkAll();fileTree.hide();content.replaceChildren(tasks.root);}
+    tasks.refresh();return;
+  }
+  if(!terminals){
+    content.replaceChildren(el('div','welcome','正在打开工作台…'));
+    run(loadTerminal);return;
+  }
   const hadTerminalFocus=!!document.activeElement?.closest('.terminal')&&!document.querySelector('dialog[open]');
   renderSidebar();renderWorkspace();renderStatus();
   if(hadTerminalFocus)requestAnimationFrame(()=>{
@@ -156,7 +238,7 @@ function render(){
     if(document.querySelector('dialog[open]'))return;
     const focused=document.activeElement;
     if(focused!==document.body&&focused!==document.documentElement&&!focused?.closest('.terminal'))return;
-    const id=activePane()?.activeTabId;if(id)terminals.focus(id);
+    const id=activePane()?.activeTabId;if(id)terminals?.focus(id);
   });
 }
 function renderSidebar(){
@@ -192,16 +274,16 @@ function workspaceMenu(workspace:Workspace):MenuItem[]{return [
   {label:'重命名项目',icon:'file',action:()=>run(async()=>{const name=await prompt('重命名项目','项目名称',workspace.name);if(name){workspace.name=name;render();save();}})},
   {label:'在资源管理器中打开',icon:'folder',action:()=>run(()=>call('path.open',{path:workspace.path}))},
   {label:'复制项目路径',icon:'copy',action:()=>run(()=>call('clipboard.write',{text:workspace.path}))},
-  {label:'关闭项目',icon:'close',danger:true,action:()=>run(async()=>{const ids=panes(workspace.tree).flatMap(p=>p.tabs);const running=ids.filter(id=>sessions.get(id)?.running&&liveIds.has(id)).length;if(!await confirm('关闭项目',running?`将关闭 ${workspace.name} 的 ${running} 个运行中终端及其子进程。项目会保留在最近打开中。`:`关闭 ${workspace.name}？项目会保留在最近打开中。`,'关闭项目'))return;for(const id of ids){if(liveIds.has(id))await call('session.close',{sessionId:id});terminals.dispose(id);sessions.delete(id);liveIds.delete(id);}state.workspaces=state.workspaces.filter(w=>w.id!==workspace.id);if(state.activeWorkspaceId===workspace.id)state.activeWorkspaceId=state.workspaces[0]?.id||null;render();save();})}
+  {label:'关闭项目',icon:'close',danger:true,action:()=>run(async()=>{const ids=panes(workspace.tree).flatMap(p=>p.tabs);const running=ids.filter(id=>sessions.get(id)?.running&&liveIds.has(id)).length;if(!await confirm('关闭项目',running?`将关闭 ${workspace.name} 的 ${running} 个运行中终端及其子进程。项目会保留在最近打开中。`:`关闭 ${workspace.name}？项目会保留在最近打开中。`,'关闭项目'))return;for(const id of ids){if(liveIds.has(id))await call('session.close',{sessionId:id});terminals?.dispose(id);sessions.delete(id);liveIds.delete(id);}state.workspaces=state.workspaces.filter(w=>w.id!==workspace.id);if(state.activeWorkspaceId===workspace.id)state.activeWorkspaceId=state.workspaces[0]?.id||null;render();save();})}
 ];}
-function selectWorkspace(id:string){state.activeWorkspaceId=id;zoomPaneId=null;render();save();void inspectWorkspace().catch(error);focusTerminal();}
-function selectSession(workspace:Workspace,pane:Pane,id:string){state.activeWorkspaceId=workspace.id;workspace.activePaneId=pane.id;pane.activeTabId=id;zoomPaneId=null;render();save();focusTerminal();}
-function focusTerminal(){const id=activePane()?.activeTabId;if(id)requestAnimationFrame(()=>terminals.focus(id));}
+function selectWorkspace(id:string){taskMode=false;state.activeWorkspaceId=id;zoomPaneId=null;render();save();void inspectWorkspace().catch(error);focusTerminal();}
+function selectSession(workspace:Workspace,pane:Pane,id:string){taskMode=false;state.activeWorkspaceId=workspace.id;workspace.activePaneId=pane.id;pane.activeTabId=id;zoomPaneId=null;render();save();focusTerminal();}
+function focusTerminal(){if(taskMode)return;const id=activePane()?.activeTabId;if(id)requestAnimationFrame(()=>terminals?.focus(id));}
 
 function renderWorkspace(){
-  terminals.parkAll();content.replaceChildren();const workspace=activeWorkspace();
-  if(!workspace){const empty=el('div','welcome');const mark=logoImage('welcome-logo');empty.append(mark,el('h1','','把终端留给真正的工作。'),el('p','','打开项目，并行运行你的 Agent。'),labeledButton('打开项目',()=>run(()=>openWorkspace()),'folder','primary'),el('span','shortcut-hint','Ctrl Shift O  打开项目     ·     Ctrl P  快速切换'));if(state.recent.length){const list=el('div','welcome-recent');list.append(el('span','section-label','最近打开'));for(const recent of state.recent.slice(0,4))list.append(labeledButton(recent.name,()=>run(()=>openWorkspace(recent.path)),'folder','recent-welcome-item'));empty.append(list);}content.append(empty);return;}
-  content.append(renderNode(workspace.tree,workspace));requestAnimationFrame(()=>{terminals.fitAll();renderFocus();});
+  terminals?.parkAll();content.replaceChildren();const workspace=activeWorkspace();
+  if(!workspace){const empty=el('div','welcome');const mark=logoImage('welcome-logo');empty.append(mark,el('h1','','打开工作台'),el('p','','选择项目，或直接启动一个独立终端。'),labeledButton('打开项目',()=>run(()=>openWorkspace()),'folder','primary'),labeledButton('临时终端',()=>run(()=>launchTemporary('shell')),'terminal','secondary'),el('span','shortcut-hint','Ctrl Shift O  打开项目     ·     Ctrl P  快速切换'));if(state.recent.length){const list=el('div','welcome-recent');list.append(el('span','section-label','最近打开'));for(const recent of state.recent.slice(0,4))list.append(labeledButton(recent.name,()=>run(()=>openWorkspace(recent.path)),'folder','recent-welcome-item'));empty.append(list);}content.append(empty);return;}
+  content.append(renderNode(workspace.tree,workspace));requestAnimationFrame(()=>{terminals?.fitAll();renderFocus();});
 }
 function renderNode(node:PaneNode,workspace:Workspace):HTMLElement {
   if(node.type==='pane')return renderPane(node,workspace);
@@ -209,9 +291,9 @@ function renderNode(node:PaneNode,workspace:Workspace):HTMLElement {
   const split=el('div',`split ${node.orientation}`);split.dataset.nodeId=node.id;const first=el('div','split-child'),second=el('div','split-child');const divider=el('div','split-divider');divider.tabIndex=0;divider.setAttribute('role','separator');divider.setAttribute('aria-orientation',node.orientation==='horizontal'?'vertical':'horizontal');divider.setAttribute('aria-label','调整分屏比例');
   const setFraction=(value:number)=>{node.fraction=Math.max(.15,Math.min(.85,value));first.style.flex=`${node.fraction} 1 0`;second.style.flex=`${1-node.fraction} 1 0`;divider.setAttribute('aria-valuenow',String(Math.round(node.fraction*100)));};setFraction(node.fraction);
   first.append(renderNode(node.first,workspace));second.append(renderNode(node.second,workspace));split.append(first,divider,second);
-  divider.addEventListener('pointerdown',event=>{event.preventDefault();divider.setPointerCapture(event.pointerId);split.classList.add('resizing');const rect=split.getBoundingClientRect();const move=(e:PointerEvent)=>{setFraction(node.orientation==='horizontal'?(e.clientX-rect.left)/rect.width:(e.clientY-rect.top)/rect.height);terminals.fitAll();};const end=()=>{divider.removeEventListener('pointermove',move);split.classList.remove('resizing');save();};divider.addEventListener('pointermove',move);divider.addEventListener('pointerup',end,{once:true});divider.addEventListener('pointercancel',end,{once:true});});
-  divider.addEventListener('keydown',event=>{if(['ArrowLeft','ArrowUp','ArrowRight','ArrowDown'].includes(event.key)){event.preventDefault();setFraction(node.fraction+(['ArrowRight','ArrowDown'].includes(event.key)?.03:-.03));terminals.fitAll();save();}});
-  divider.addEventListener('dblclick',()=>{setFraction(.5);terminals.fitAll();save();});return split;
+  divider.addEventListener('pointerdown',event=>{event.preventDefault();divider.setPointerCapture(event.pointerId);split.classList.add('resizing');const rect=split.getBoundingClientRect();const move=(e:PointerEvent)=>{setFraction(node.orientation==='horizontal'?(e.clientX-rect.left)/rect.width:(e.clientY-rect.top)/rect.height);terminals?.fitAll();};const end=()=>{divider.removeEventListener('pointermove',move);split.classList.remove('resizing');save();};divider.addEventListener('pointermove',move);divider.addEventListener('pointerup',end,{once:true});divider.addEventListener('pointercancel',end,{once:true});});
+  divider.addEventListener('keydown',event=>{if(['ArrowLeft','ArrowUp','ArrowRight','ArrowDown'].includes(event.key)){event.preventDefault();setFraction(node.fraction+(['ArrowRight','ArrowDown'].includes(event.key)?.03:-.03));terminals?.fitAll();save();}});
+  divider.addEventListener('dblclick',()=>{setFraction(.5);terminals?.fitAll();save();});return split;
 }
 function renderPane(pane:Pane,workspace:Workspace):HTMLElement {
   const node=el('section','pane');node.dataset.paneId=pane.id;node.setAttribute('aria-label','终端分屏');
@@ -230,7 +312,7 @@ function renderPane(pane:Pane,workspace:Workspace):HTMLElement {
   tabbar.append(tabs,actions);node.append(tabbar);
   const terminalArea=el('div','terminal-area');const session=pane.activeTabId?sessions.get(pane.activeTabId):undefined;
   if(session){
-    terminals.attach(session,terminalArea,liveIds.has(session.id));
+    terminals?.attach(session,terminalArea,liveIds.has(session.id));
     if(!session.running||!liveIds.has(session.id)){
       const ended=el('div','session-ended');
       // The transparent WebGL link canvas has z-index 2 and otherwise receives
@@ -281,6 +363,7 @@ async function openWorkspace(path?:string){
       initialPath:activeWorkspace()?.path||state.recent[0]?.path
     });
   if(!location)return;
+  taskMode=false;
   const existing=state.workspaces.find(workspace=>workspaceKey(workspace.path)===workspaceKey(location.path));
   if(existing){selectWorkspace(existing.id);return;}
   const pane=newPane();
@@ -324,6 +407,8 @@ function resolveDestination(target:SessionDestination,sessionId:string,previousI
   return {workspace,pane:findPane(workspace.tree,target.paneId)||panes(workspace.tree)[0]};
 }
 function attachStartedSession(session:SessionInfo,target:SessionDestination,previousId?:string){
+  taskMode=false;
+  zoomPaneId=null;
   const {workspace,pane}=resolveDestination(target,session.id,previousId);
   const replaceId=previousId&&pane.tabs.includes(previousId)?previousId:session.id;
   const index=pane.tabs.indexOf(replaceId);
@@ -333,12 +418,17 @@ function attachStartedSession(session:SessionInfo,target:SessionDestination,prev
       const at=currentPane.tabs.indexOf(previousId);if(at<0)continue;
       currentPane.tabs.splice(at,1);if(currentPane.activeTabId===previousId)currentPane.activeTabId=currentPane.tabs[Math.max(0,at-1)]||null;
     }
-    terminals.dispose(previousId);sessions.delete(previousId);liveIds.delete(previousId);
+    terminals?.dispose(previousId);sessions.delete(previousId);liveIds.delete(previousId);
   }
   mergeSession(session);liveIds.add(session.id);moveTab(state.workspaces,session.id,pane,beforeId);
   workspace.activePaneId=pane.id;state.activeWorkspaceId=workspace.id;
   if(session.workspaceId!==workspace.id)void call('session.move',{sessionId:session.id,workspaceId:workspace.id}).catch(error);
   render();save();focusTerminal();
+}
+async function launchTemporary(agentId:string){
+  const session=await call<SessionInfo>('session.temporary',{agentId});
+  mergeSession(session);liveIds.add(session.id);
+  await continueTask(session);
 }
 async function launch(agentId:string,workspace=activeWorkspace(),pane=activePane(),nativeSessionId?:string){
   if(!workspace||!pane)return;const target=captureDestination(workspace,pane);
@@ -355,12 +445,14 @@ async function split(workspace:Workspace,pane:Pane,orientation:'horizontal'|'ver
   splitPane(currentWorkspace,currentPane.id,orientation);
   render();save();
 }
-async function closeSession(id:string){const session=sessions.get(id);if(!session)return;if(session.running&&liveIds.has(id)&&!await confirm('关闭终端',`关闭「${session.title}」将停止此终端和它启动的子进程。`,'关闭终端'))return;if(liveIds.has(id))await call('session.close',{sessionId:id});for(const workspace of state.workspaces)for(const pane of panes(workspace.tree)){const index=pane.tabs.indexOf(id);if(index>=0){pane.tabs.splice(index,1);if(pane.activeTabId===id)pane.activeTabId=pane.tabs[Math.max(0,index-1)]||null;}}liveIds.delete(id);sessions.delete(id);terminals.dispose(id);render();save();focusTerminal();}
+async function closeSession(id:string){const session=sessions.get(id);if(!session)return;if(session.running&&liveIds.has(id)&&!await confirm('关闭终端',`关闭「${session.title}」将停止此终端和它启动的子进程。`,'关闭终端'))return;if(liveIds.has(id))await call('session.close',{sessionId:id});for(const workspace of state.workspaces)for(const pane of panes(workspace.tree)){const index=pane.tabs.indexOf(id);if(index>=0){pane.tabs.splice(index,1);if(pane.activeTabId===id)pane.activeTabId=pane.tabs[Math.max(0,index-1)]||null;}}liveIds.delete(id);sessions.delete(id);terminals?.dispose(id);render();save();focusTerminal();}
 async function resumeSession(session:SessionInfo,workspace:Workspace,pane:Pane){
   const previousId=session.id;if(resumingSessions.has(previousId))return;
   const target=captureDestination(workspace,pane);resumingSessions.add(previousId);
   try{
-    const next=liveIds.has(previousId)
+    // A task's prompt and grant live only in the broker. Never replace an
+    // unavailable task with a blank terminal and fabricated local metadata.
+    const next=liveIds.has(previousId)||session.taskPrompt||session.anchorId
       ?await call<SessionInfo>('session.resume',{sessionId:previousId})
       :await call<SessionInfo>('session.create',{workspaceId:target.id,cwd:session.cwd||target.path,agentId:session.agentId,title:session.title,nativeSessionId:session.nativeSessionId,cols:session.cols,rows:session.rows});
     attachStartedSession(next,target,previousId);
@@ -372,7 +464,7 @@ async function resumeSession(session:SessionInfo,workspace:Workspace,pane:Pane){
   }
 }
 function hasTabDrag(event:DragEvent){return !!event.dataTransfer?.types.includes('application/x-weirdo-session');}
-function wireTab(node:HTMLElement,id:string,workspace:Workspace,pane:Pane){node.draggable=true;node.addEventListener('dragstart',event=>{event.dataTransfer!.setData('application/x-weirdo-session',JSON.stringify({id,session:sessions.get(id)}));event.dataTransfer!.effectAllowed='move';node.classList.add('dragging');});node.addEventListener('dragend',()=>node.classList.remove('dragging'));node.addEventListener('dragover',event=>{if(hasTabDrag(event)){event.preventDefault();event.stopPropagation();node.classList.add('drop-target');}});node.addEventListener('dragleave',()=>node.classList.remove('drop-target'));node.addEventListener('drop',event=>{node.classList.remove('drop-target');dropTab(event,workspace,pane,id);});node.addEventListener('dblclick',()=>run(()=>renameSession(id)));node.addEventListener('contextmenu',event=>{event.preventDefault();menu([{label:'重命名',icon:'file',action:()=>run(()=>renameSession(id))},{label:'复制 Session ID',icon:'copy',disabled:!sessions.get(id)?.nativeSessionId,action:()=>run(()=>call('clipboard.write',{text:sessions.get(id)?.nativeSessionId||''}))},{label:'复制终端文本',icon:'copy',action:()=>run(()=>call('clipboard.write',{text:terminals.text(id)}))},{label:'关闭终端',icon:'close',danger:true,action:()=>run(()=>closeSession(id))}],{x:event.clientX,y:event.clientY});});}
+function wireTab(node:HTMLElement,id:string,workspace:Workspace,pane:Pane){node.draggable=true;node.addEventListener('dragstart',event=>{event.dataTransfer!.setData('application/x-weirdo-session',JSON.stringify({id,session:snapshotSession(sessions.get(id)!)}));event.dataTransfer!.effectAllowed='move';node.classList.add('dragging');});node.addEventListener('dragend',()=>node.classList.remove('dragging'));node.addEventListener('dragover',event=>{if(hasTabDrag(event)){event.preventDefault();event.stopPropagation();node.classList.add('drop-target');}});node.addEventListener('dragleave',()=>node.classList.remove('drop-target'));node.addEventListener('drop',event=>{node.classList.remove('drop-target');dropTab(event,workspace,pane,id);});node.addEventListener('dblclick',()=>run(()=>renameSession(id)));node.addEventListener('contextmenu',event=>{event.preventDefault();menu([{label:'重命名',icon:'file',action:()=>run(()=>renameSession(id))},{label:'复制 Session ID',icon:'copy',disabled:!sessions.get(id)?.nativeSessionId,action:()=>run(()=>call('clipboard.write',{text:sessions.get(id)?.nativeSessionId||''}))},{label:'复制终端文本',icon:'copy',action:()=>run(()=>call('clipboard.write',{text:terminals?.text(id)||''}))},{label:'关闭终端',icon:'close',danger:true,action:()=>run(()=>closeSession(id))}],{x:event.clientX,y:event.clientY});});}
 function dropTab(event:DragEvent,workspace:Workspace,pane:Pane,beforeId?:string){if(!hasTabDrag(event))return;event.preventDefault();event.stopPropagation();try{const data=JSON.parse(event.dataTransfer!.getData('application/x-weirdo-session'));if(typeof data.id!=='string'||data.id===beforeId)return;if(!sessions.has(data.id)&&data.session?.id===data.id){mergeSession(data.session);liveIds.add(data.id);}if(!sessions.has(data.id))return;moveTab(state.workspaces,data.id,pane,beforeId);workspace.activePaneId=pane.id;state.activeWorkspaceId=workspace.id;void call('session.move',{sessionId:data.id,workspaceId:workspace.id}).catch(error);render();save();focusTerminal();}catch(errorValue){error(errorValue);}}
 async function renameSession(id:string){const session=sessions.get(id);if(!session)return;const name=await prompt('重命名终端','终端名称',session.title);if(!name)return;if(liveIds.has(id))await call('session.rename',{sessionId:id,title:name});session.title=name;render();save();}
 
@@ -390,6 +482,7 @@ function inspectPath(path:string):Promise<WorkspaceInfo>{
   workspaceInspections.set(key,request);return request;
 }
 async function inspectWorkspace(){
+  if(taskMode)return;
   const workspace=activeWorkspace();if(!workspace)return;const token=++inspectionId;
   const paths=new Map<string,string>();const activePath=activeSession()?.cwd||workspace.path;paths.set(workspaceKey(activePath),activePath);
   for(const node of content.querySelectorAll<HTMLElement>('.pane[data-pane-id]')){
@@ -404,7 +497,7 @@ async function inspectWorkspace(){
   }
 }
 function quotePath(path:string){return `'${path.replace(/'/g,"''")}'`;}
-function insertPath(path:string){const session=activeSession();if(!session?.running){toast('先选择一个运行中的终端。');return;}terminals.insert(session.id,`${quotePath(path)} `);}
+function insertPath(path:string){const session=activeSession();if(!session?.running){toast('先选择一个运行中的终端。');return;}terminals?.insert(session.id,`${quotePath(path)} `);}
 content.addEventListener('dragover',event=>{if(event.dataTransfer?.types.includes('application/x-weirdo-path'))event.preventDefault();});content.addEventListener('drop',event=>{const path=event.dataTransfer?.getData('application/x-weirdo-path');if(path){event.preventDefault();const paneNode=(event.target as HTMLElement).closest<HTMLElement>('[data-pane-id]');const workspace=activeWorkspace();if(workspace&&paneNode)workspace.activePaneId=paneNode.dataset.paneId!;insertPath(path);}});
 document.addEventListener('dragend',()=>{for(const node of document.querySelectorAll('.pane.tab-drop-target'))node.classList.remove('tab-drop-target');});
 
@@ -413,7 +506,7 @@ function openQuickOpen(){
   const d=dialog('快速切换',true);d.element.classList.add('quick-dialog');const search=el('input','command-search');search.placeholder='搜索项目、终端或 Agent…';search.setAttribute('aria-label','搜索项目、终端或 Agent');const list=el('div','command-results');d.body.append(search,list);let selected=0;let entries:{title:string;detail:string;icon:string;action:()=>void}[]=[];
   const renderResults=()=>{const query=search.value.toLocaleLowerCase().trim();const all:{title:string;detail:string;icon:string;action:()=>void}[]=[];
     for(const workspace of state.workspaces){all.push({title:workspace.name,detail:workspace.path,icon:'folder',action:()=>selectWorkspace(workspace.id)});for(const pane of panes(workspace.tree))for(const id of pane.tabs){const session=sessions.get(id);if(session)all.push({title:session.title,detail:`${workspace.name} · ${activity(session).label}`,icon:'terminal',action:()=>selectSession(workspace,pane,id)});}}
-    for(const agent of agents)all.push({title:`启动 ${agent.name}`,detail:activeWorkspace()?.name||'先打开项目',icon:'plus',action:()=>run(async()=>{if(!activeWorkspace())await openWorkspace();await launch(agent.id);})});
+    for(const agent of agents)all.push({title:`启动 ${agent.name}`,detail:activeWorkspace()?.name||'临时空间',icon:'plus',action:()=>run(()=>activeWorkspace()?launch(agent.id):launchTemporary(agent.id))});
     for(const recent of state.recent.filter(r=>!state.workspaces.some(w=>w.path.toLowerCase()===r.path.toLowerCase())))all.push({title:recent.name,detail:`最近 · ${recent.path}`,icon:'history',action:()=>run(()=>openWorkspace(recent.path))});
     all.push({title:'打开项目',detail:'选择文件夹',icon:'folder',action:()=>run(()=>openWorkspace())},{title:'Agent 与外观设置',detail:'命令、环境变量、主题',icon:'settings',action:openSettings},{title:'Agent 活动监视器',detail:'独立窗口',icon:'monitor',action:()=>run(()=>call('window.monitor'))});
     entries=all.filter(item=>!query||`${item.title} ${item.detail}`.toLocaleLowerCase().includes(query)).slice(0,40);selected=Math.max(0,Math.min(selected,entries.length-1));list.replaceChildren();entries.forEach((item,index)=>{const row=labeledButton(item.title,()=>{d.close();item.action();},item.icon,'command-result');row.classList.toggle('selected',index===selected);row.append(el('span','command-detail',item.detail));list.append(row);});if(!entries.length)list.append(el('p','empty-copy','未找到匹配项。'));
@@ -605,18 +698,34 @@ function editAgent(existing?:AgentProfile,done?:()=>void,focusModel=false){
 function renderAppearanceSettings(panel:HTMLElement){
   const row=el('div','preference-row');row.append(el('div','', '界面主题'));const choices=el('div','segmented');for(const theme of ['dark','light']as const){const b=labeledButton(theme==='dark'?'深色':'浅色',()=>{state.theme=theme;applyTheme();save();panel.replaceChildren();renderAppearanceSettings(panel);},theme==='dark'?'moon':'sun');b.classList.toggle('active',state.theme===theme);choices.append(b);}row.append(choices);panel.append(row);
   const font=input('终端字号',String(state.fontSize),'number');font.input.min='10';font.input.max='24';font.input.addEventListener('change',()=>{state.fontSize=Math.max(10,Math.min(24,Number(font.input.value)||13));font.input.value=String(state.fontSize);applyTheme();save();});panel.append(font.label);
-  const shortcuts=[['Ctrl Alt W','全局显示 / 隐藏 Weirdo'],['Ctrl Alt Shift W','全局打开 Agent 活动监视器'],['Ctrl P','快速切换项目、终端与 Agent'],['Ctrl Shift O','打开项目'],['Ctrl Shift T','新建终端'],['Ctrl Shift D / Ctrl Alt D','向右 / 向下分屏'],['Ctrl Shift E','最大化当前分屏'],['Ctrl Shift W','关闭当前终端'],['Ctrl Shift C / Ctrl Shift V','复制 / 粘贴'],['Ctrl F','搜索当前终端'],['Ctrl ,','打开设置']];const table=el('div','shortcut-table');for(const [key,description]of shortcuts){const item=el('div','shortcut-row');item.append(el('kbd','',key),el('span','',description));table.append(item);}panel.append(table,el('p','settings-note','关闭主窗口会保留后台任务。通过托盘重新打开。完整退出操作由托盘菜单提供。'));
+  const shortcuts=[['Ctrl Alt Space','快速任务 · 预览当前焦点对象'],['Ctrl Alt W','全局显示 / 隐藏 Weirdo'],['Ctrl Alt Shift W','全局打开 Agent 活动监视器'],['Ctrl P','快速切换项目、终端与 Agent'],['Ctrl Shift O','打开项目'],['Ctrl Shift T','新建终端'],['Ctrl Shift D / Ctrl Alt D','向右 / 向下分屏'],['Ctrl Shift E','最大化当前分屏'],['Ctrl Shift W','关闭当前终端'],['Ctrl Shift C / Ctrl Shift V','复制 / 粘贴'],['Ctrl F','搜索当前终端'],['Ctrl ,','打开设置']];const table=el('div','shortcut-table');for(const [key,description]of shortcuts){const item=el('div','shortcut-row');item.append(el('kbd','',key),el('span','',description));table.append(item);}panel.append(table,el('p','settings-note','关闭主窗口会保留后台任务。通过托盘重新打开。完整退出操作由托盘菜单提供。'));
 }
-function renderAboutSettings(panel:HTMLElement){panel.append(el('h3','about-title',`Weirdo for Windows ${appVersion}`),el('p','settings-description','为多 Agent 工作设计的 Windows 终端工作台。打开项目，让官方 CLI 保持原生体验。'),el('p','settings-note','Weirdo · MIT License\n终端字体 JetBrains Mono · 界面字体 Onest'));
+function renderAboutSettings(panel:HTMLElement){panel.append(el('h3','about-title',`Weirdo for Windows ${appVersion}`),el('p','settings-description','从任务开始，按需关联项目和对象。Agent 由本机 CLI 在后台运行。'),el('p','settings-note','Weirdo · MIT License\n终端字体 JetBrains Mono · 界面字体 Onest'));
   const result=el('div','update-result');const check=labeledButton('检查更新',()=>run(async()=>{check.disabled=true;try{const update=await call<{configured:boolean;available:boolean;currentVersion:string;version?:string;notes?:string;error?:string}>('updates.check');result.replaceChildren();if(update.error)result.append(el('p','error-text',update.error));else if(!update.configured)result.append(el('p','muted','尚未配置更新源。此构建不会从未知地址下载更新。'));else if(!update.available)result.append(el('p','muted',`当前已是更新源中的最新版本 (${update.currentVersion})。`));else {result.append(el('p','',`发现版本 ${update.version}`));if(update.notes)result.append(el('p','settings-note',update.notes));result.append(labeledButton('下载并安装',()=>run(async()=>{if(await confirm('安装更新','请先停止所有运行中的终端。安装包校验通过后，Weirdo 将关闭所有窗口和后台服务，退出后启动安装。项目布局和原生 Session ID 会保留。','继续'))await call('updates.install');}),'download','primary'));}}finally{check.disabled=false;}}),'refresh','secondary');panel.append(check,result);
   const feed=input('更新源（HTTPS URL 或本地 JSON 文件）');feed.input.placeholder='https://…/updates.json';panel.append(feed.label,labeledButton('保存更新源',()=>run(async()=>{await call('updates.configure',{feedUrl:feed.input.value.trim()});toast('更新源已保存。');}),undefined,'secondary'));
 }
 
-function openTerminalSearch(){const session=activeSession();if(!session)return;const d=dialog('搜索终端');const field=input('查找文本');d.body.append(field.label);const feedback=el('span','muted');d.footer.append(feedback,labeledButton('上一个',()=>{feedback.textContent=terminals.search(session.id,field.input.value,true)?'':'未找到';}),labeledButton('下一个',()=>{feedback.textContent=terminals.search(session.id,field.input.value)?'':'未找到';},undefined,'primary'));field.input.addEventListener('input',()=>{feedback.textContent=terminals.search(session.id,field.input.value)?'':'未找到';});field.input.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();feedback.textContent=terminals.search(session.id,field.input.value,event.shiftKey)?'':'未找到';}});field.input.focus();}
+function openTerminalSearch(){const session=activeSession();if(!session)return;const d=dialog('搜索终端');const field=input('查找文本');d.body.append(field.label);const feedback=el('span','muted');d.footer.append(feedback,labeledButton('上一个',()=>{feedback.textContent=terminals?.search(session.id,field.input.value,true)?'':'未找到';}),labeledButton('下一个',()=>{feedback.textContent=terminals?.search(session.id,field.input.value)?'':'未找到';},undefined,'primary'));field.input.addEventListener('input',()=>{feedback.textContent=terminals?.search(session.id,field.input.value)?'':'未找到';});field.input.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();feedback.textContent=terminals?.search(session.id,field.input.value,event.shiftKey)?'':'未找到';}});field.input.focus();}
 
 function mergeSession(info:SessionInfo){const existing=sessions.get(info.id);if(existing)Object.assign(existing,info);else sessions.set(info.id,{...info});}
 function onOutput(chunk:Chunk){const session=sessions.get(chunk.sessionId);if(session){session.lastOutputAt=new Date().toISOString();session.bytesRead+=chunk.data.length;}}
-on<SessionInfo[]>('sessions.changed',items=>{if(!Array.isArray(items))return;const previous=new Set(liveIds);liveIds.clear();for(const item of items){mergeSession(item);liveIds.add(item.id);}const layoutChanged=items.some(item=>!previous.has(item.id))||[...previous].some(id=>!liveIds.has(id));if(booted){if(layoutChanged)scheduleRender();else updateActivity();}});
+on<SessionInfo[]>('sessions.changed',items=>{
+  if(!Array.isArray(items))return;
+  const removed=new Set(liveIds);
+  liveIds.clear();
+  let added=false;
+  for(const item of items){
+    if(!removed.delete(item.id))added=true;
+    mergeSession(item);liveIds.add(item.id);
+  }
+  // The initiating window replaces a resumed tab in its original split on reply.
+  for(const id of resumingSessions)removed.delete(id);
+  for(const id of removed){terminals?.dispose(id);sessions.delete(id);}
+  discardSessions(state,removed);
+  if(booted){
+    if(added||removed.size||taskMode)scheduleRender();else updateActivity();
+  }
+});
 on<SessionInfo>('terminal.exit',info=>{mergeSession(info);if(booted)scheduleRender();});
 on<AgentProfile[]>('agents.changed',values=>{
   if(!Array.isArray(values))return;
@@ -625,6 +734,9 @@ on<AgentProfile[]>('agents.changed',values=>{
 });
 on<{state:Partial<AppState>|null}>('state.changed',payload=>{
   if(!booted||monitorMode)return;
+  if(quickMode){
+    state=restoreState(payload.state);document.documentElement.dataset.theme=state.theme;tasks.refresh();return;
+  }
   // Another window owns this write. Reconcile layouts without writing it back.
   clearTimeout(saveTimer);
   saveTimer=undefined;
@@ -648,8 +760,16 @@ on<{message?:string}>('broker.disconnected',payload=>{
   error(payload?.message||'终端服务连接已中断。请重新打开 Weirdo 以连接已有会话。');
 });
 on<{version:string}>('updates.available',payload=>toast(`Weirdo ${payload.version} 已可用。可在设置 → 更新中安装。`));
-on<{sessionId:string}>('focus.session',payload=>{for(const workspace of state.workspaces)for(const pane of panes(workspace.tree))if(pane.tabs.includes(payload.sessionId)){selectSession(workspace,pane,payload.sessionId);return;}});
-function updateActivity(){if(monitorMode){renderMonitor();return;}for(const node of document.querySelectorAll<HTMLElement>('[data-session-id]')){const session=sessions.get(node.dataset.sessionId!);if(!session)continue;const dot=node.querySelector('.status-dot');if(dot)dot.className=`status-dot ${activity(session).kind}`;}const workspace=activeWorkspace();if(workspace)for(const footer of content.querySelectorAll<HTMLElement>('[data-status-for]')){const pane=findPane(workspace.tree,footer.dataset.statusFor!);if(pane)renderPaneStatus(footer,pane,workspace);}renderStatus();}
+on('quick.open',()=>{if(quickMode&&booted)run(()=>tasks.wake());});
+on('open.settings',()=>{if(booted&&!quickMode&&!monitorMode)openSettings();});
+on('open.workbench',()=>{if(booted&&!quickMode&&!monitorMode)showWorkbench();});
+on<{sessionId:string}>('focus.session',payload=>run(async()=>{
+  if(quickMode||monitorMode||!booted)return;
+  const item=(await call<SessionInfo[]>('session.list')).find(s=>s.id===payload.sessionId);
+  if(!item)throw new Error('会话已关闭。');
+  mergeSession(item);liveIds.add(item.id);await continueTask(item);
+}));
+function updateActivity(){if(taskMode)return;if(monitorMode){renderMonitor();return;}for(const node of document.querySelectorAll<HTMLElement>('[data-session-id]')){const session=sessions.get(node.dataset.sessionId!);if(!session)continue;const dot=node.querySelector('.status-dot');if(dot)dot.className=`status-dot ${activity(session).kind}`;}const workspace=activeWorkspace();if(workspace)for(const footer of content.querySelectorAll<HTMLElement>('[data-status-for]')){const pane=findPane(workspace.tree,footer.dataset.statusFor!);if(pane)renderPaneStatus(footer,pane,workspace);}renderStatus();}
 
 function renderMonitor(){
   app.className='monitor-app';const header=el('header','monitor-header');header.append(icon('monitor',18),el('h1','','Agent 活动'),labeledButton('工作台',()=>run(()=>call('window.show')),'arrow','small-button'),windowControls());bindTitlebar(header);const list=el('div','monitor-list');const items=[...sessions.values()].filter(s=>liveIds.has(s.id)).sort((a,b)=>Number(b.running)-Number(a.running)||Date.parse(b.startedAt)-Date.parse(a.startedAt));
@@ -659,11 +779,17 @@ function renderMonitor(){
 }
 
 document.addEventListener('keydown',event=>{
-  if(event.key==='Escape'){closeMenu();return;}if(document.querySelector('dialog[open]'))return;
-  const key=event.code;if(event.ctrlKey&&key==='KeyP'){event.preventDefault();openQuickOpen();return;}if(event.ctrlKey&&key==='Comma'){event.preventDefault();openSettings();return;}if(event.ctrlKey&&key==='KeyF'){event.preventDefault();openTerminalSearch();return;}
+  if(event.isComposing)return;
+  if(event.key==='Escape'){
+    if(quickMode&&!document.querySelector('dialog[open],.context-menu'))run(()=>call('window.hide'));
+    closeMenu();return;
+  }
+  if(quickMode||document.querySelector('dialog[open]'))return;
+  const key=event.code;if(event.ctrlKey&&key==='KeyP'){event.preventDefault();openQuickOpen();return;}if(event.ctrlKey&&key==='Comma'){event.preventDefault();openSettings();return;}if(!taskMode&&event.ctrlKey&&key==='KeyF'){event.preventDefault();openTerminalSearch();return;}
   if(event.ctrlKey&&event.shiftKey&&key==='KeyO'){event.preventDefault();run(()=>openWorkspace());return;}
-  if(event.ctrlKey&&event.shiftKey&&key==='KeyT'){event.preventDefault();if(activeWorkspace())run(()=>launch('shell'));else run(()=>openWorkspace());return;}
+  if(event.ctrlKey&&event.shiftKey&&key==='KeyT'){event.preventDefault();run(()=>activeWorkspace()?launch('shell'):launchTemporary('shell'));return;}
   if(event.ctrlKey&&event.shiftKey&&key==='KeyN'){event.preventDefault();run(()=>call('window.new'));return;}
+  if(taskMode)return;
   const workspace=activeWorkspace(),pane=activePane();if(!workspace||!pane)return;
   if(event.ctrlKey&&key==='KeyD'&&(event.shiftKey||event.altKey)){event.preventDefault();run(()=>split(workspace,pane,event.altKey?'vertical':'horizontal'));return;}
   if(event.ctrlKey&&event.shiftKey&&key==='KeyE'){event.preventDefault();zoomPaneId=zoomPaneId?null:pane.id;renderWorkspace();focusTerminal();return;}
@@ -676,11 +802,17 @@ async function bootstrap(){
   if(!isDesktop){app.className='desktop-required';app.append(logoImage('welcome-logo'),el('h1','','请打开 Weirdo Windows 桌面应用'),el('p','','真实终端由 Windows ConPTY 提供。此浏览器页面没有桌面连接。'));return;}
   const loading=el('div','boot-message');loading.append(logoImage('welcome-logo'),el('p','','正在连接本机终端…'));
   app.className='boot-shell';app.append(startupTitlebar(),loading);
-  try{const data=await call<Bootstrap>('bootstrap');state=restoreState(data.state);agents=data.agents||[];appVersion=data.appVersion||appVersion;homePath=data.homePath||'';for(const snapshot of state.sessionSnapshots)mergeSession({...snapshot,running:false});for(const session of data.sessions||[]){mergeSession(session);liveIds.add(session.id);}
-    const assigned=new Set(state.workspaces.flatMap(w=>panes(w.tree).flatMap(p=>p.tabs)));
-    for(const session of data.sessions||[])if(!assigned.has(session.id)){let workspace=state.workspaces.find(w=>w.id===session.workspaceId)||state.workspaces.find(w=>w.path.toLowerCase()===session.cwd.toLowerCase());if(!workspace){const pane=newPane();workspace={id:session.workspaceId||crypto.randomUUID(),name:baseName(session.cwd),path:session.cwd,pinned:false,tree:pane,activePaneId:pane.id};state.workspaces.push(workspace);}const pane=panes(workspace.tree)[0];pane.tabs.push(session.id);pane.activeTabId ||= session.id;}
+  try{const data=await call<Bootstrap>('bootstrap');state=restoreState(data.state);
+    pruneArchive(state,data.sessions,data.archiveLimit);
+    agents=data.agents||[];appVersion=data.appVersion||appVersion;homePath=data.homePath||'';
+    for(const snapshot of state.sessionSnapshots)mergeSession({...snapshot,running:false});
+    for(const session of data.sessions||[]){mergeSession(session);liveIds.add(session.id);}
+    if(!monitorMode&&!quickMode)for(const session of data.sessions||[])placeSession(session);
     if(!state.activeWorkspaceId&&state.workspaces.length)state.activeWorkspaceId=state.workspaces[0].id;
-    terminals.configureWindows(data.windowsBuild);applyTheme();booted=true;app.className='';if(!monitorMode)setupShell();render();void refreshWindowState().catch(error);for(const warning of data.warnings||[])toast(warning,true);if(!monitorMode){void inspectWorkspace().catch(error);focusTerminal();}
+    windowsBuild=data.windowsBuild;applyTheme();app.className='';
+    if(!monitorMode){setupTasks();if(!quickMode)setupShell();}
+    booted=true;render();if(taskMode)tasks.focus();void refreshWindowState().catch(error);for(const warning of data.warnings||[])toast(warning,true);if(!monitorMode){void inspectWorkspace().catch(error);focusTerminal();}
+    if(quickMode)return;
     setInterval(updateActivity,1500);setInterval(()=>{if(!monitorMode&&document.visibilityState==='visible')void inspectWorkspace().catch(()=>{});},10000);
   }catch(cause){app.replaceChildren();const failure=el('div','boot-failure');failure.append(el('h1','','无法连接终端服务'),el('p','',cause instanceof Error?cause.message:String(cause)),labeledButton('重试',()=>location.reload(),'refresh','primary'));app.className='boot-shell';app.append(startupTitlebar(),failure);}
 }

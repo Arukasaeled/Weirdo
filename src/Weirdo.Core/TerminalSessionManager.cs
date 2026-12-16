@@ -9,7 +9,7 @@ namespace Weirdo.Core;
 public sealed class TerminalSessionManager : IDisposable
 {
     private const int ReplayCharacterLimit = 1_048_576; // ~2 MiB UTF-16, per terminal.
-    private const int MaximumArchivedSessions = 32;
+    public const int MaximumArchivedSessions = 32;
     private readonly ConcurrentDictionary<string, Entry> _sessions = new();
     private readonly Channel<object> _events = Channel.CreateBounded<object>(new BoundedChannelOptions(512)
     {
@@ -22,7 +22,7 @@ public sealed class TerminalSessionManager : IDisposable
 
     public TerminalSessionManager() => _dispatch = Task.Run(DispatchAsync);
 
-    public SessionInfo Create(SessionRequest request, LaunchSpec launch)
+    public SessionInfo Create(SessionRequest request, LaunchSpec launch, string? taskPrompt = null, string? anchorId = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         var process = new ConPtyProcess(launch, request.Cols, request.Rows);
@@ -30,6 +30,7 @@ public sealed class TerminalSessionManager : IDisposable
         {
             Id = Guid.NewGuid().ToString("N"), TrackingId = request.TrackingId, WorkspaceId = request.WorkspaceId,
             Title = string.IsNullOrWhiteSpace(request.Title) ? request.AgentId : request.Title,
+            TaskPrompt = taskPrompt, AnchorId = anchorId,
             AgentId = request.AgentId, Cwd = Path.GetFullPath(launch.Cwd), ProcessId = process.ProcessId,
             Running = true, StartedAt = DateTimeOffset.UtcNow, NativeSessionId = launch.NativeSessionId,
             Cols = request.Cols, Rows = request.Rows
@@ -63,7 +64,8 @@ public sealed class TerminalSessionManager : IDisposable
     /// <summary>Closes an owned terminal and releases its replay after exit.</summary>
     public void Forget(string id)
     {
-        var entry = Find(id);
+        // Restored records and already evicted replays have no process entry.
+        if (!_sessions.TryGetValue(id, out var entry)) return;
         bool running;
         lock (entry.Gate) { entry.ForgetOnExit = true; running = entry.Info.Running; }
         if (running) entry.Process.Terminate();
@@ -140,9 +142,13 @@ public sealed class TerminalSessionManager : IDisposable
         }
         _events.Writer.WriteAsync(snapshot).AsTask().GetAwaiter().GetResult();
         if (entry.ForgetOnExit) _sessions.TryRemove(entry.Info.Id, out _);
-        foreach (var archived in List().Where(s => !s.Running).OrderByDescending(s => s.StartedAt).Skip(MaximumArchivedSessions))
+        foreach (var archived in ExpiredArchives(List()))
             _sessions.TryRemove(archived.Id, out _);
     }
+
+    public static IEnumerable<SessionInfo> ExpiredArchives(IEnumerable<SessionInfo> sessions) =>
+        sessions.Where(s => !s.Running).OrderByDescending(s => s.StartedAt)
+            .ThenBy(s => s.Id, StringComparer.Ordinal).Skip(MaximumArchivedSessions);
 
     private async Task DispatchAsync()
     {

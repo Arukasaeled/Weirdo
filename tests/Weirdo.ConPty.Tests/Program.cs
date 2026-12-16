@@ -44,7 +44,10 @@ var started = Stopwatch.StartNew();
 using var manager = new TerminalSessionManager();
 var events = new ConcurrentQueue<TerminalChunk>();
 manager.Output += events.Enqueue;
-var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../"));
+var solution = new DirectoryInfo(AppContext.BaseDirectory);
+while (!File.Exists(Path.Combine(solution.FullName, "Weirdo.slnx")))
+    solution = solution.Parent ?? throw new DirectoryNotFoundException("Weirdo.slnx not found above the test binary.");
+var root = solution.FullName;
 var executable = Environment.ProcessPath!;
 LaunchSpec Launch(Dictionary<string,string>? env = null) => new($"\"{executable}\" --worker", root, env ?? new(), null);
 SessionInfo Spawn(string title) => manager.Create(new() { WorkspaceId = "test", AgentId = "test-worker", Title = title, Cwd = root }, Launch(new() { ["WEIRDO_TEST_ENV"] = "代理保留" }));
@@ -131,6 +134,13 @@ manager.Write(sessions[2].Id, "__exit7__\r");
 await WaitExit(sessions[2].Id);
 Assert(manager.List().Single(s => s.Id == sessions[2].Id).ExitCode == 7, "Wrong child exit code.");
 Pass("Native nonzero exit code is reported accurately");
+manager.Write(sessions[2].Id, "\u001b[I");
+manager.Write(sessions[2].Id, "\u001b[O");
+var inputRejected = false;
+try { manager.Write(sessions[2].Id, "user input"); }
+catch (InvalidOperationException) { inputRejected = true; }
+Assert(inputRejected, "Input after exit was silently lost.");
+Pass("Only delayed focus reports are ignored after exit");
 manager.Forget(sessions[2].Id);
 Assert(manager.List().All(s => s.Id != sessions[2].Id), "Forgotten session retains replay.");
 Pass("Forget releases archived terminal buffers");

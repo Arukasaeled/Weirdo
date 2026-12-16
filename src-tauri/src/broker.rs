@@ -165,7 +165,9 @@ impl Connection {
                         let _ = response.send(result);
                     }
                 } else {
-                    let _ = app.emit_to(&label, "host-event", &message);
+                    if label != "quick" || message["type"] != "terminal.output" {
+                        let _ = app.emit_to(&label, "host-event", &message);
+                    }
                     if message["type"] == "broker.stopping" {
                         super::close_interface(&app);
                     }

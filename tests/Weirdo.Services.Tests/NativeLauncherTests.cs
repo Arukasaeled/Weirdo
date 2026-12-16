@@ -45,6 +45,55 @@ internal static class NativeLauncherTests
         var shellResult = await RunAsync(shellLaunch);
         check(shellResult.ExitCode == 23 && shellResult.Output == "explicit-shell" && shellResult.Error.Length == 0,
             "explicit PowerShell Command still evaluates shell expressions");
+        await TaskArgumentsAsync(check, fixtureRoot, testExecutable);
+    }
+
+    private static async Task TaskArgumentsAsync(Action<bool, string> check, string root, string executable)
+    {
+        const string prompt = "--help 中文 \"引号\" & echo %PATH% | < > ! ^ $(whoami)\r\n第二行 '🌏' \"尾部\"\\";
+        var fixture = CommandResolver.QuoteWindows(executable) + " --native-launch-fixture";
+        var shimDirectory = Path.Combine(root, "npm 工具 & scripts");
+        var package = Directory.CreateDirectory(Path.Combine(shimDirectory, "node_modules", "@google", "gemini-cli", "bundle"));
+        var shim = Path.Combine(shimDirectory, "gemini.cmd");
+        File.WriteAllText(shim, "@echo off\r\nexit /b 99\r\n\"%_prog%\" \"%dp0%\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js\" %*\r\n");
+        File.WriteAllText(Path.Combine(package.FullName, "gemini.js"), "process.stdout.write(JSON.stringify(process.argv.slice(2)))");
+        var script = Path.Combine(shimDirectory, "unknown.cmd");
+        File.WriteAllText(script, "@echo %*\r\n");
+        var catalog = new AgentCatalog(Path.Combine(root, "task-launcher"));
+        catalog.Save([
+            new() { Id = "claude", Name = "Claude fixture", Command = fixture, Kind = "claude", Model = "test/model" },
+            new() { Id = "codex", Name = "Codex fixture", Command = fixture + " --no-daemon", Kind = "codex" },
+            new() { Id = "gemini", Name = "Gemini fixture", Command = CommandResolver.QuoteWindows(shim), Kind = "gemini" },
+            new() { Id = "custom", Name = "Custom", Command = fixture, Kind = "custom" },
+            new() { Id = "script", Name = "Script", Command = CommandResolver.QuoteWindows(script), Kind = "claude" },
+            new() { Id = "cmd", Name = "Shell wrapper", Command = "cmd.exe /c claude", Kind = "claude" },
+            new() { Id = "continue", Name = "Existing session", Command = fixture + " \"--continue\"", Kind = "claude" }
+        ]);
+        foreach (var kind in new[] { "claude", "codex", "gemini" })
+        {
+            var request = new SessionRequest { AgentId = kind, Cwd = root };
+            var launch = catalog.Resolve(request, prompt);
+            var result = await RunAsync(launch);
+            using var document = JsonDocument.Parse(result.Output);
+            var actual = kind == "gemini" ? document.RootElement : document.RootElement.GetProperty("arguments");
+            string?[] expected = kind switch
+            {
+                "claude" => ["--model", "test/model", "--session-id", launch.NativeSessionId, "--", prompt],
+                "codex" => ["--no-daemon", "--", prompt],
+                _ => ["--session-id", launch.NativeSessionId, "--prompt-interactive=" + prompt]
+            };
+            check(actual.EnumerateArray().Select(arg => arg.GetString()).SequenceEqual(expected),
+                $"{kind} interactive task receives the literal multiline prompt in one argument");
+            var resume = catalog.Resolve(request with { NativeSessionId = launch.NativeSessionId ?? Guid.NewGuid().ToString() });
+            check(!resume.CommandLine.Contains("第二行") && resume.CommandLine.Contains("resume"),
+                $"{kind} resume does not resubmit the initial prompt");
+        }
+        foreach (var id in new[] { "shell", "custom", "script", "cmd", "continue" })
+        {
+            try { catalog.Resolve(new() { AgentId = id, Cwd = root }, prompt); }
+            catch (ArgumentException) { check(true, $"{id} cannot receive an automatic task prompt"); continue; }
+            throw new Exception($"Unexpected prompt delivery through {id}");
+        }
     }
 
     private static async Task<(int ExitCode, string Output, string Error)> RunAsync(LaunchSpec launch)

@@ -65,6 +65,40 @@ public static class CommandResolver
 
     public static string QuotePowerShell(string value) => "'" + value.Replace("'", "''") + "'";
 
+    internal static (string Path, string Tail) NativeTaskCommand(string path, string tail, string kind, IReadOnlyDictionary<string,string> environment)
+    {
+        var extension = Path.GetExtension(path).ToLowerInvariant();
+        if (extension == ".exe" && ClaudeModelOptions.IsNativeCommand(QuoteWindows(path))) return (path, tail);
+
+        // npm shims forward %* through cmd.exe. Even a CRT-quoted argument can
+        // expand variables or become another command there. Invoke the installed
+        // entry point directly and never interpolate task text into a script.
+        if (extension is ".cmd" or ".bat" or ".ps1")
+        {
+            var package = kind switch
+            {
+                "claude" => "@anthropic-ai/claude-code",
+                "codex" => "@openai/codex",
+                "gemini" => "@google/gemini-cli",
+                _ => throw new ArgumentException("Unsupported Agent integration.")
+            };
+            var shim = File.ReadAllText(path).Replace('\\', '/');
+            var entry = Regex.Match(shim, @"(?:%dp0%|%~dp0|\$basedir)/?((?:node_modules/|\.\./)" +
+                Regex.Escape(package) + @"/(?:[\w-]+/)*(?:[\w.-]+\.[cm]?js|" + kind + @"\.exe))""", RegexOptions.IgnoreCase);
+            if (entry.Success)
+            {
+                var directory = Path.GetDirectoryName(path)!;
+                var target = Path.GetFullPath(entry.Groups[1].Value, directory);
+                if (!File.Exists(target)) throw new FileNotFoundException("未找到已安装的 Agent 入口。", target);
+                if (target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return (target, tail);
+                var node = Path.Combine(directory, "node.exe");
+                if (!File.Exists(node)) node = FindExecutable("node.exe", environment) ?? throw new FileNotFoundException("未找到 node.exe。");
+                return (node, (QuoteWindows(target) + " " + tail).TrimEnd());
+            }
+        }
+        throw new ArgumentException("任务需要原生 CLI 可执行文件或官方 npm 启动脚本，不能通过 Shell 传递任务正文。");
+    }
+
     public static string QuoteWindows(string value)
     {
         var result = new StringBuilder("\"");

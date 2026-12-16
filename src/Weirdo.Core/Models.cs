@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Weirdo.Core;
 
@@ -38,6 +39,10 @@ public sealed record SessionInfo
     public string TrackingId { get; init; } = "";
     public string WorkspaceId { get; set; } = "";
     public string Title { get; set; } = "";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TaskPrompt { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AnchorId { get; init; }
     public string AgentId { get; init; } = "shell";
     public string Cwd { get; set; } = "";
     public int ProcessId { get; set; }

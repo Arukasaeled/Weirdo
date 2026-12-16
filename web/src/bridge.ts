@@ -1,5 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 
 interface HostEvent {
   type: string;
@@ -13,7 +14,9 @@ export const isDesktop = isTauri();
 
 function registerHostEvents(): Promise<void> {
   if (!registration) {
-    registration = listen<HostEvent>('host-event', event => {
+    // Each window has its own broker subscription. An unscoped listener also
+    // receives peers' copies, including echoes of our own pending layout saves.
+    registration = getCurrentWebviewWindow().listen<HostEvent>('host-event', event => {
       const message = event.payload;
       if (!message || typeof message.type !== 'string') return;
       for (const handler of listeners.get(message.type) || []) handler(message.payload);

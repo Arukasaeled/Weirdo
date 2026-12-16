@@ -1,6 +1,6 @@
 // Pane-tree adaptation under MIT. Original source and copyright in SOURCE-NOTICE.md.
 // Windows changes: typed JSON tree, immutable split/removal, per-pane tab transfer.
-import type { Pane, PaneNode, Workspace, AppState } from './types.ts';
+import type { Pane, PaneNode, Workspace, AppState, SessionInfo } from './types.ts';
 export function newPane():Pane { return {type:'pane',id:crypto.randomUUID(),tabs:[],activeTabId:null}; }
 export function panes(node:PaneNode):Pane[] { return node.type==='pane' ? [node] : [...panes(node.first),...panes(node.second)]; }
 export function findPane(node:PaneNode,id:string):Pane|undefined { return panes(node).find(p=>p.id===id); }
@@ -24,6 +24,34 @@ export function moveTab(workspaces:Workspace[],sessionId:string,targetPane:Pane,
   }
   const index=beforeId?targetPane.tabs.indexOf(beforeId):-1;
   targetPane.tabs.splice(index<0?targetPane.tabs.length:index,0,sessionId);targetPane.activeTabId=sessionId;
+}
+export function discardSessions(state:AppState,removed:Set<string>){
+  if(!removed.size)return;
+  state.sessionSnapshots=state.sessionSnapshots.filter(s=>!removed.has(s.id));
+  state.workspaces=state.workspaces.filter(workspace=>{
+    let affected=false;
+    const leaves=panes(workspace.tree);
+    for(const pane of leaves){
+      if(!pane.tabs.some(id=>removed.has(id)))continue;
+      affected=true;
+      const index=pane.tabs.indexOf(pane.activeTabId||'');
+      pane.tabs=pane.tabs.filter(id=>!removed.has(id));
+      if(pane.activeTabId&&removed.has(pane.activeTabId))pane.activeTabId=pane.tabs[Math.max(0,index-1)]||pane.tabs[0]||null;
+    }
+    return !affected||workspace.pinned||!workspace.id.startsWith('task-')||leaves.some(p=>p.tabs.length);
+  });
+  if(!state.workspaces.some(w=>w.id===state.activeWorkspaceId))state.activeWorkspaceId=state.workspaces[0]?.id||null;
+}
+
+// The broker can evict records while every window is closed. Only prune older
+// snapshots when its archive is full. Legacy snapshots remain recoverable.
+export function pruneArchive(state:AppState,records:SessionInfo[],limit?:number){
+  if(!limit)return;
+  const archived=records.filter(s=>!s.running);
+  if(archived.length<limit)return;
+  const cutoff=Math.min(...archived.map(s=>Date.parse(s.startedAt)));
+  const known=new Set(records.map(s=>s.id));
+  discardSessions(state,new Set(state.sessionSnapshots.filter(s=>!known.has(s.id)&&Date.parse(s.startedAt)<cutoff).map(s=>s.id)));
 }
 function validNode(value:any,seen:Set<string>,depth=0):value is PaneNode {
   if(!value||typeof value.id!=='string'||seen.has(value.id)||depth>12)return false;seen.add(value.id);

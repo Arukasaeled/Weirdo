@@ -87,11 +87,34 @@ internal sealed class Broker : IDisposable
     {
         lock (mutationLock)
         {
-            if (sessions.TryGetValue(info.Id, out var saved)) sessions[info.Id] = saved with { Info = info };
+            if (!sessions.TryGetValue(info.Id, out var saved)) return;
+            sessions[info.Id] = saved with { Info = info };
+            TrimArchives();
+            Persist();
+            Broadcast("terminal.exit", Node(info, BrokerJsonContext.Default.SessionInfo));
+            BroadcastSessions();
         }
-        Persist();
-        Broadcast("terminal.exit", Node(info, BrokerJsonContext.Default.SessionInfo));
-        BroadcastSessions();
+    }
+
+    // Called under mutationLock or during single-threaded restore. The broker also
+    // owns sessions from earlier runs, which have no entry in the terminal manager.
+    private bool TrimArchives()
+    {
+        var expired = TerminalSessionManager.ExpiredArchives(sessions.Values.Select(s => s.Info)).ToArray();
+        foreach (var info in expired) RemoveSession(info.Id);
+        return expired.Length != 0;
+    }
+
+    private void RemoveSession(string id)
+    {
+        if (!sessions.TryRemove(id, out var removed)) return;
+        terminals.Forget(id);
+        if (removed.Info.AnchorId is { } anchor &&
+            !sessions.Values.Any(s => string.Equals(s.Info.AnchorId, anchor, StringComparison.OrdinalIgnoreCase)))
+        {
+            try { ContextStore.Forget(anchor); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppPaths.Log(e); }
+        }
     }
 
     private void BroadcastSessions() => Broadcast("sessions.changed", Node(List(), BrokerJsonContext.Default.SessionInfoArray));
@@ -112,6 +135,14 @@ internal sealed class Broker : IDisposable
                 return null;
             case "session.list":
                 return Node(List(), BrokerJsonContext.Default.SessionInfoArray);
+            case "task.start":
+                var task = payload.Deserialize(BrokerJsonContext.Default.TaskStartRequest)
+                    ?? throw new ArgumentException("A task request is required.");
+                lock (mutationLock)
+                    return Node(StartTask(task, payload), BrokerJsonContext.Default.SessionInfo);
+            case "session.temporary":
+                lock (mutationLock)
+                    return Node(StartInSpace(String("agentId")), BrokerJsonContext.Default.SessionInfo);
             case "session.create":
                 lock (mutationLock)
                 {
@@ -124,20 +155,17 @@ internal sealed class Broker : IDisposable
                 {
                     if (!sessions.TryGetValue(String("sessionId"), out var saved))
                         throw new InvalidOperationException("Session no longer exists.");
-                    var running = List().FirstOrDefault(session => session.Id == saved.Info.Id && session.Running);
-                    if (running is not null) return Node(running, BrokerJsonContext.Default.SessionInfo);
+                    var previous = terminals.List().FirstOrDefault(s => s.Id == saved.Info.Id) ?? saved.Info;
+                    if (previous.Running) return Node(previous, BrokerJsonContext.Default.SessionInfo);
                     var resumed = Create(saved.Request with
                     {
-                        NativeSessionId = saved.Info.NativeSessionId,
-                        Title = saved.Info.Title,
-                        Cwd = saved.Info.Cwd,
-                        Cols = saved.Info.Cols,
-                        Rows = saved.Info.Rows
-                    });
-                    sessions.TryRemove(saved.Info.Id, out _);
-                    if (terminals.List().Any(session => session.Id == saved.Info.Id)) terminals.Forget(saved.Info.Id);
-                    Persist();
-                    BroadcastSessions();
+                        // A short-lived Codex task may exit before the first discovery tick.
+                        NativeSessionId = previous.NativeSessionId ?? (previous.TaskPrompt is null ? null : agents.DiscoverNativeSession(previous)),
+                        Title = previous.Title,
+                        Cwd = previous.Cwd,
+                        Cols = previous.Cols,
+                        Rows = previous.Rows
+                    }, previous: previous);
                     return Node(resumed, BrokerJsonContext.Default.SessionInfo);
                 }
             case "session.input":
@@ -154,9 +182,7 @@ internal sealed class Broker : IDisposable
             case "session.close":
                 lock (mutationLock)
                 {
-                    var closeId = String("sessionId");
-                    sessions.TryRemove(closeId, out _);
-                    if (terminals.List().Any(session => session.Id == closeId)) terminals.Forget(closeId);
+                    RemoveSession(String("sessionId"));
                     Persist();
                     BroadcastSessions();
                     return null;
@@ -206,6 +232,27 @@ internal sealed class Broker : IDisposable
                 return Node(agents.Models(String("agentId")), CoreJsonContext.Default.AgentModelChoices);
             case "agents.models.sync":
                 return Node(await agents.SyncModelsAsync(String("agentId")), CoreJsonContext.Default.AgentModelSyncResult);
+            case "task.review":
+                var review = List().FirstOrDefault(s => s.Id == String("sessionId"))
+                    ?? throw new InvalidOperationException("会话已关闭。");
+                return await TaskReview.ReadAsync(review, payload);
+            case "context.pin":
+                return ContextStore.Pin(payload);
+            case "context.get":
+                return ContextStore.Get(String("id"));
+            case "context.refresh":
+                return await ContextStore.RefreshAsync(String("id"));
+            case "context.browser":
+                return await BrowserContext.CaptureAsync(payload.GetProperty("port").GetInt32());
+            case "context.file":
+                return ContextStore.FileAnchor(String("path"));
+            case "context.sourceMap":
+                return SourceMapContext.Read(payload);
+            case "context.mcp":
+                return ContextStore.McpConfiguration(String("id"));
+            case "context.forget":
+                ContextStore.Forget(String("id"));
+                return null;
             case "workspace.inspect":
                 return Node(await workspace.InspectAsync(String("path")), BrokerJsonContext.Default.WorkspaceInfo);
             case "workspace.resolve":
@@ -260,16 +307,64 @@ internal sealed class Broker : IDisposable
         return Task.CompletedTask;
     }
 
-    private SessionInfo Create(SessionRequest request)
+    private SessionInfo StartTask(TaskStartRequest task, JsonElement payload)
+    {
+        if (string.IsNullOrWhiteSpace(task.AgentId)) throw new ArgumentException("请选择 Agent。");
+        if (string.IsNullOrWhiteSpace(task.Prompt) || task.Prompt.Contains('\0'))
+            throw new ArgumentException("任务正文不能为空或包含 NUL 字符。");
+        using var lines = new StringReader(task.Prompt.TrimStart());
+        var firstLine = lines.ReadLine()!.TrimEnd();
+        var title = firstLine.Length <= 48 ? firstLine : string.Concat(firstLine.EnumerateRunes().Take(47)) + "…";
+        if (!payload.TryGetProperty("target", out _)) return StartInSpace(task.AgentId, task, title);
+        var id = ContextStore.Pin(payload)["id"]!.GetValue<string>();
+        try { return StartInSpace(task.AgentId, task with { AnchorId = id }, title); }
+        catch { ContextStore.Forget(id); throw; }
+    }
+
+    private SessionInfo StartInSpace(string agentId, TaskStartRequest? task = null, string? title = null)
+    {
+        var independent = string.IsNullOrWhiteSpace(task?.Cwd);
+        var id = Guid.NewGuid().ToString("N");
+        var cwd = independent
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WeirdoTasks", id)
+            : task!.Cwd!;
+        if (!Path.IsPathFullyQualified(cwd)) throw new ArgumentException("请指定完整的任务目录路径。");
+        var request = new SessionRequest
+        {
+            AgentId = agentId, Title = title, Cwd = cwd,
+            WorkspaceId = independent || string.IsNullOrWhiteSpace(task?.WorkspaceId) ? "task-" + id : task.WorkspaceId
+        };
+        if (independent) Directory.CreateDirectory(cwd);
+        try { return Create(request, task); }
+        catch
+        {
+            if (independent)
+            {
+                // Remove only an empty directory allocated by this failed start.
+                try { Directory.Delete(cwd); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { AppPaths.Log(error); }
+            }
+            throw;
+        }
+    }
+
+    private SessionInfo Create(SessionRequest request, TaskStartRequest? task = null, SessionInfo? previous = null)
     {
         if (preparingUpdate) throw new InvalidOperationException("Weirdo is preparing an update or shutting down. New terminals are temporarily disabled.");
         if (List().Count(session => session.Running) >= 64) throw new InvalidOperationException("Close a terminal before creating more (64 maximum).");
         request = request with { TrackingId = Guid.NewGuid().ToString("N") };
-        var launch = agents.Resolve(request);
-        var profile = agents.List().FirstOrDefault(agent => agent.Id == request.AgentId);
-        request = request with { Title = request.Title ?? profile?.Name ?? "Terminal" };
-        var info = terminals.Create(request, launch);
+        // The augmented prompt is launch-only. Even a resume without a native ID
+        // must never submit it again or depend on the anchor still existing.
+        var initialPrompt = task?.Prompt;
+        if (task?.AnchorId is { } reference) initialPrompt += "\n\n" + ContextStore.Describe(reference);
+        var launch = agents.Resolve(request, initialPrompt);
+        var anchorId = task?.AnchorId ?? previous?.AnchorId;
+        if (anchorId is not null) launch.Environment["WEIRDO_ANCHOR_ID"] = anchorId;
+        request = request with { Title = request.Title ?? agents.List().FirstOrDefault(agent => agent.Id == request.AgentId)?.Name ?? "Terminal" };
+        var info = terminals.Create(request, launch, task?.Prompt ?? previous?.TaskPrompt, anchorId);
         sessions[info.Id] = new(info, request with { NativeSessionId = launch.NativeSessionId });
+        // Transfer ownership before releasing the previous record and publishing the list.
+        if (previous != null) RemoveSession(previous.Id);
         Persist();
         BroadcastSessions();
         return info;
@@ -283,13 +378,16 @@ internal sealed class Broker : IDisposable
             while (await timer.WaitForNextTickAsync(stop.Token))
             {
                 var changed = false;
-                foreach (var live in List())
+                lock (mutationLock)
                 {
-                    if (sessions.TryGetValue(live.Id, out var current) &&
-                        (current.Info.Cwd != live.Cwd || current.Info.Cols != live.Cols || current.Info.Rows != live.Rows))
+                    foreach (var live in terminals.List())
                     {
-                        sessions[live.Id] = current with { Info = live };
-                        changed = true;
+                        if (sessions.TryGetValue(live.Id, out var current) &&
+                            (current.Info.Cwd != live.Cwd || current.Info.Cols != live.Cols || current.Info.Rows != live.Rows))
+                        {
+                            sessions[live.Id] = current with { Info = live };
+                            changed = true;
+                        }
                     }
                 }
                 foreach (var info in List().Where(session => session.Running && session.NativeSessionId is null && session.AgentId != "shell"))
@@ -298,17 +396,21 @@ internal sealed class Broker : IDisposable
                     {
                         var nativeId = agents.DiscoverNativeSession(info);
                         if (nativeId is null) continue;
-                        if (terminals.List().Any(session => session.Id == info.Id)) terminals.UpdateNativeSessionId(info.Id, nativeId);
-                        if (sessions.TryGetValue(info.Id, out var saved))
+                        lock (mutationLock)
                         {
+                            if (!sessions.TryGetValue(info.Id, out var saved)) continue;
+                            if (terminals.List().Any(session => session.Id == info.Id)) terminals.UpdateNativeSessionId(info.Id, nativeId);
                             saved.Info.NativeSessionId = nativeId;
                             changed = true;
                         }
                     }
                     catch (Exception error) { AppPaths.Log(error); }
                 }
-                if (changed) Persist();
-                BroadcastSessions();
+                lock (mutationLock)
+                {
+                    if (changed) Persist();
+                    BroadcastSessions();
+                }
             }
         }
         catch (OperationCanceledException) { }
@@ -350,6 +452,7 @@ internal sealed class Broker : IDisposable
                     session.Info.ProcessId = 0;
                     sessions[session.Info.Id] = session;
                 }
+                if (TrimArchives()) Persist();
             }
             finally { CryptographicOperations.ZeroMemory(plaintext); }
         }
@@ -425,7 +528,7 @@ internal sealed class Broker : IDisposable
                 var kind = envelope.RootElement.GetProperty("type").GetString();
                 // Preserve input and mutation arrival order. Disk and process probes
                 // run independently so typing is responsive during inspection.
-                if (kind is "session.input" or "session.resize" or "session.close" or "session.move" or "session.rename" or "state.save" or "agents.save")
+                if (kind is "session.input" or "session.resize" or "session.close" or "session.move" or "session.rename" or "state.save" or "agents.save" or "context.forget")
                     await HandleRequest(peer, line, peerId);
                 else
                     running.Add(Task.Run(() => HandleRequest(peer, line, peerId)));

@@ -1,0 +1,79 @@
+/* Task mode keeps the native workbench mounted, with its terminals parked. */
+.app-shell.task-mode {grid-template-rows:45px minmax(0,1fr)}
+.task-mode .body {display:block}
+.task-mode .sidebar,.task-mode .sidebar-resizer,.task-mode .statusbar {display:none}
+.task-mode .workspace-content {height:100%}
+.task-mode .topbar {background:var(--bg);border-color:transparent}
+.task-mode .brand {width:auto;margin-right:16px}
+.task-mode .platform-tag,.task-mode .quick-open kbd {display:none}
+.task-mode .sidebar-toggle,.task-mode .home-button,.app-shell:not(.task-mode) .work-button {display:none}
+.home-button,.work-button {color:var(--secondary);flex:none}
+.task-mode .quick-open {flex:0 1 auto;margin:0 0 0 auto;background:transparent;color:var(--secondary)}
+.task-mode .toolbar-actions {gap:2px}
+.task-mode .toolbar-actions .secondary-tool {display:none}
+.task-heading,.task-options,.task-context,.task-list-header,.task-row,.task-receipt,.quick-header {display:flex;align-items:center;gap:9px}
+.task-home {overflow:auto;height:100%;padding:clamp(36px,13vh,160px) 36px 32px}
+.task-center {width:min(100%,704px);margin:auto}
+.task-heading {margin:0 0 26px;gap:13px}
+.task-heading img {width:40px;height:40px}
+.task-heading h1 {font-size:26px;font-weight:550;letter-spacing:-.6px}
+.task-entry {background:var(--raised);border:1px solid color-mix(in srgb,var(--muted) 32%,var(--border));border-radius:18px;padding:15px 15px 12px;box-shadow:0 5px 18px #0000000c}
+.task-entry:focus-within {border-color:color-mix(in srgb,var(--focus) 70%,var(--border))}
+.task-input {display:block;width:100%;padding:3px 5px 8px;font-size:16px;background:none;border:none;outline:none!important;resize:none;line-height:1.7}
+.task-input::placeholder {color:var(--secondary)}
+.task-options {margin-top:12px;gap:5px}
+.task-options .button,.task-agent {min-height:32px;min-width:0;border-radius:9px}
+.task-options .button span,.object-chip span {min-width:0;overflow:hidden;text-overflow:ellipsis}
+.task-agent {border:0;padding:5px;max-width:32%;background:var(--hover);color:var(--text);cursor:pointer}
+.task-agent option {background:var(--raised)}
+.task-options .task-project,.task-options .task-attach {color:var(--secondary);max-width:32%}
+.task-options kbd {margin-left:auto;margin-right:5px}
+.task-options .task-send {width:34px;height:34px;border-radius:50%;padding:0;flex:none}
+.task-send svg {transform:rotate(-90deg);width:19px;height:19px}
+.task-context {margin:0 0 12px;gap:3px}
+.task-context:empty,.task-receipt:empty {display:none}
+.object-chip {min-width:0;max-width:100%;background:var(--selected);border-radius:8px;color:var(--accent-strong)}
+.object-chip.suggested {background:transparent;color:var(--secondary);border:1px dashed var(--muted)}
+.task-receipt {margin:12px 4px;color:var(--secondary);overflow-wrap:anywhere;line-height:1.6}
+.task-receipt svg {color:var(--green)}
+.task-receipt .muted,.task-receipt button {flex:none}
+.task-receipt .small-button {margin-left:auto}
+.task-list-header {margin:32px 6px 10px;color:var(--secondary)}
+.task-list-header strong {font-weight:500;font-size:13px}
+.task-list-header span {color:var(--muted)}
+.task-filter {margin-left:auto;width:128px;padding:5px 8px;background:transparent;border-color:transparent;text-align:right}
+.task-filter:hover,.task-filter:focus {border-color:var(--border);background:var(--chrome);text-align:left}
+.task-row {border-bottom:1px solid var(--border);gap:4px;padding-right:6px}
+.task-row:hover,.task-row:focus-within {background:var(--hover);border-radius:9px}
+.task-open {flex:1;min-width:0;text-align:left;gap:12px;padding:13px 8px}
+.task-meta {display:grid;gap:5px;min-width:0;flex:1}
+.task-meta span {font-size:14px}
+.task-open small {color:var(--secondary);font-size:11px}
+.task-open .agent-icon,.task-open .agent-icon img {width:21px;height:21px}
+.task-no-results {padding:24px 8px;color:var(--muted);border-top:1px solid var(--border)}
+.task-shortcut {color:var(--muted);margin-top:36px;text-align:center;font-size:11px}
+.task-shortcut kbd {border:1px solid var(--border);padding:3px 6px;border-radius:5px;margin-right:5px}
+.quick-app {display:flex;flex-direction:column;border:1px solid var(--border)}
+.quick-header {height:42px;padding:0 10px 0 17px;flex:none;user-select:none}
+.quick-header img {width:23px;height:23px}
+.quick-header .button:first-of-type {margin-left:auto}
+.quick-app .task-home {padding:5px 16px 12px}
+.quick-app .task-entry {border-radius:13px;padding:10px}
+.quick-app .task-input {height:70px;font-size:15px}
+.quick-app .task-options {margin-top:5px}
+.quick-app .task-list-header {margin:13px 6px 4px}
+.quick-app .task-open {padding:8px}
+.quick-app .task-meta span {font-size:13px}
+.quick-app .task-meta {gap:2px}
+.quick-app .task-entry {position:sticky;top:0;z-index:1}
+.object-properties {display:grid;grid-template-columns:minmax(70px,30%) 1fr;gap:8px;overflow-wrap:anywhere;line-height:1.6;user-select:text}
+.object-properties dt {color:var(--secondary)}
+.object-properties dd {margin:0}
+.task-crop {max-width:100%;max-height:160px;display:block;margin:10px auto}
+.context-menu {max-height:calc(100vh - 16px);overflow:auto}
+@media(max-width:580px){
+  .task-options .button {padding:5px}
+  .task-options .task-attach span,.task-options kbd {display:none}
+  .task-options .task-send {margin-left:auto}
+  .task-receipt {flex-wrap:wrap}
+}

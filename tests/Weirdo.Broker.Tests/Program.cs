@@ -5,6 +5,12 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 
+if (args.Contains("--task-worker"))
+{
+    Console.WriteLine(args.Contains("--resume") && !args.Contains("--") ? "RESUME_ONLY" : "START_TASK");
+    return;
+}
+
 if (args.Contains("--ordered-worker"))
 {
     Console.InputEncoding = new UTF8Encoding(false);
@@ -15,7 +21,10 @@ if (args.Contains("--ordered-worker"))
     return;
 }
 
-var project = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../"));
+var root = new DirectoryInfo(AppContext.BaseDirectory);
+while (!File.Exists(Path.Combine(root.FullName, "Weirdo.slnx")))
+    root = root.Parent ?? throw new DirectoryNotFoundException("Weirdo.slnx not found above the test binary.");
+var project = root.FullName;
 var appArgument=Array.IndexOf(args,"--app-dir");
 var source = appArgument>=0 && appArgument+1<args.Length ? Path.GetFullPath(args[appArgument+1]) : Path.Combine(project, "src/Weirdo.Broker/bin/Debug/net10.0-windows/win-x64");
 var evidence = Path.Combine(project, "tests/Weirdo.Broker.Tests/artifacts", DateTimeOffset.Now.ToString("yyyyMMdd-HHmmss"));
@@ -28,7 +37,7 @@ foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirec
     Directory.CreateDirectory(Path.GetDirectoryName(target)!);
     File.Copy(file, target, true);
 }
-var executable = Path.Combine(snapshot, "Weirdo.Broker.exe");
+var executable = Path.GetFullPath(Path.Combine(snapshot, "Weirdo.Broker.exe"));
 var identity = WindowsIdentity.GetCurrent().User!.Value;
 var pipeName = "weirdo-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity + data.ToUpperInvariant())))[..24];
 var results = new List<object>();
@@ -105,6 +114,71 @@ try
             && diagnosticBootstrap.RootElement.GetProperty("result").GetProperty("brokerPid").GetInt32() == broker.Id);
 
     var initialBootstrap = await rpc.Call("bootstrap");
+    Record("UI and broker use the same archive limit", initialBootstrap.GetProperty("archiveLimit").GetInt32() == 32);
+    var filePath = Path.Combine(data, "object-reference.txt");
+    File.WriteAllText(filePath, "a");
+    var target = await rpc.Call("context.file", new { path = filePath });
+    var pinned = await rpc.Call("context.pin", new { target });
+    var anchorId = pinned.GetProperty("id").GetString()!;
+    var reference = new { id = anchorId };
+    var original = await rpc.Call("context.get", reference);
+    Record("Context routes preserve the selected file", original.GetProperty("target").GetProperty("path").GetString() == filePath);
+    var browserValidated = false;
+    try { await rpc.Call("context.browser", new { port = 0 }); }
+    catch (InvalidOperationException error) { browserValidated = error.Message.Contains("port"); }
+    Record("Browser route validates the requested port before connecting", browserValidated);
+    var bundle = Path.Combine(data, "bundle.js");
+    var mapFile = Path.Combine(data, "bundle space.js.map");
+    var locationRequest = new { target = new { source = "editor", path = bundle } };
+    File.WriteAllText(mapFile, """{"version":3,"sources":["main.ts"],"sourcesContent":["private"],"names":[],"mappings":"AAAA"}""");
+    File.WriteAllText(bundle, "const unrelated = '/*# sourceMappingURL=bundle%20space.js.map */';\n// sourceMappingURL=bundle%20space.js.map");
+    Record("Ordinary strings and non-directive comments cannot select a map",
+        (await rpc.Call("context.sourceMap", locationRequest)).ValueKind == JsonValueKind.Null);
+    foreach (var directive in new[] { "//# sourceMappingURL=bundle%20space.js.map", "/*# sourceMappingURL=bundle%20space.js.map */" })
+    {
+        File.WriteAllText(bundle, "let n=1;\n" + directive + "\nconst other = \"//# sourceMappingURL=wrong.map\";");
+        var result = await rpc.Call("context.sourceMap", locationRequest);
+        Record("Local percent-encoded source map via " + directive[..3],
+            result.GetProperty("mapPath").GetString() == mapFile && !result.GetProperty("map").TryGetProperty("sourcesContent", out _));
+    }
+    var same = await rpc.Call("context.refresh", reference);
+    File.AppendAllText(filePath, "b");
+    var edited = await rpc.Call("context.refresh", reference);
+    Record("File anchor advances only for changed metadata", same.GetProperty("version").GetInt32() == 1
+        && edited.GetProperty("version").GetInt32() == 2 && edited.GetProperty("changes").GetProperty("bytes").GetInt32() == 2
+        && !edited.GetProperty("changes").TryGetProperty("path", out _));
+    var config = await rpc.Call("context.mcp", reference);
+    var configArgs = config.GetProperty("args").EnumerateArray().Select(arg => arg.GetString()!).ToArray();
+    Record("MCP configuration targets the same broker, isolated profile and anchor",
+        config.GetProperty("command").GetString() == executable && configArgs.SequenceEqual(["--mcp", "--data-dir", data, "--anchor-id", anchorId]));
+    var mcpStart = new ProcessStartInfo(executable)
+    {
+        UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true
+    };
+    foreach (var arg in configArgs) mcpStart.ArgumentList.Add(arg);
+    using (var mcp = Process.Start(mcpStart)!)
+    {
+        await mcp.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}""");
+        await mcp.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
+        await mcp.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"weirdo_context","arguments":{"since":1}}}""");
+        await mcp.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"weirdo_context","arguments":{"id":"other"}}}""");
+        mcp.StandardInput.Close();
+        var lines = (await mcp.StandardOutput.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(10))).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        using var delta = JsonDocument.Parse(lines[1]);
+        using var change = JsonDocument.Parse(delta.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!);
+        Record("MCP reads only the granted object and omits unchanged fields", lines.Length == 3
+            && lines[0].Contains("capabilities") && lines[2].Contains("error")
+            && change.RootElement.GetProperty("changes").GetProperty("bytes").GetInt32() == 2
+            && !change.RootElement.TryGetProperty("target", out _));
+    }
+    await rpc.Call("context.forget", reference);
+    var revoked = false;
+    try { await rpc.Call("context.get", reference); } catch (InvalidOperationException) { revoked = true; }
+    Record("Revoked anchors cannot be queried", revoked);
+    var rejected = false;
+    try { await rpc.Call("task.start", new { agentId = "missing-fixture", prompt = "test", cwd = data, target }); }
+    catch (InvalidOperationException) { rejected = true; }
+    Record("Rejected task leaves no orphaned reference", rejected && !Directory.EnumerateFiles(Path.Combine(data, "anchors")).Any());
     Record("An isolated profile does not import legacy user state", initialBootstrap.GetProperty("state").ValueKind == JsonValueKind.Null
         && !File.Exists(Path.Combine(data, "migration-previous-v1.json")));
     var customProfile = JsonSerializer.SerializeToElement(new
@@ -267,6 +341,52 @@ try
         }
     }
     finally { CryptographicOperations.ZeroMemory(archive); }
+
+    // Exercise eviction with actual short-lived ConPTY children, no remote CLI.
+    broker = StartBroker();
+    string shared, survivor;
+    using (var limit = await Connect())
+    {
+        var command = "\"" + Environment.ProcessPath + "\" --task-worker";
+        await limit.Call("agents.save", new { agents = new[] { new { id = "worker", name = "Worker", kind = "claude", command, env = new { } } } });
+        var worker = new { agentId = "worker", cwd = data, workspaceId = "fixture", prompt = "交接正文", target };
+        var firstTask = await limit.Call("task.start", worker);
+        var unique = firstTask.GetProperty("anchorId").GetString()!;
+        var sharedTask = await limit.Call("task.start", worker);
+        shared = sharedTask.GetProperty("anchorId").GetString()!;
+        for (var i = 0; i < 31; i++)
+            await limit.Call("session.create", new { agentId = "worker", cwd = data, workspaceId = "fixture", cols = 100, rows = 30 });
+        var handoff = await limit.Call("task.start", new { worker.agentId, worker.cwd, worker.workspaceId, worker.prompt, anchorId = shared });
+        survivor = handoff.GetProperty("id").GetString()!;
+        await WaitExit(limit, survivor);
+        for (var i = 0; i < 100 && (await Sessions(limit)).Length > 32; i++) await Task.Delay(30);
+        var retained = await Sessions(limit);
+        Record("Archived session limit removes old records and releases only unshared references",
+            retained.Length == 32 && !retained.Any(s => s.GetProperty("id").GetString() == sharedTask.GetProperty("id").GetString())
+            && !File.Exists(Path.Combine(data, "anchors", unique + ".bin"))
+            && (await limit.Call("context.get", new { id = shared })).GetProperty("version").GetInt32() == 1);
+        await limit.Call("broker.shutdown");
+        await broker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+    }
+    broker.Dispose();
+    broker = StartBroker();
+    using (var restart = await Connect())
+    {
+        var restored = await Sessions(restart);
+        var resumedTask = await restart.Call("session.resume", new { sessionId = survivor });
+        var newId = resumedTask.GetProperty("id").GetString()!;
+        await WaitExit(restart, newId);
+        var replay = await restart.Call("session.replay", new { sessionId = newId });
+        Record("Restart and immediate task exit preserve metadata without replaying the prompt",
+            restored.Length == 32 && (await Sessions(restart)).Length == 32
+            && resumedTask.GetProperty("anchorId").GetString() == shared && resumedTask.GetProperty("taskPrompt").GetString() == "交接正文"
+            && replay.GetProperty("data").GetString()!.Contains("RESUME_ONLY")
+            && (await restart.Call("context.get", new { id = shared })).GetProperty("version").GetInt32() == 1);
+        await restart.Call("session.close", new { sessionId = newId });
+        Record("Closing the last resumed owner revokes its anchor", !File.Exists(Path.Combine(data, "anchors", shared + ".bin")));
+        await restart.Call("broker.shutdown");
+        await broker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+    }
 }
 finally
 {

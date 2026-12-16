@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod broker;
+mod semantic;
 
 use broker::{BrokerProcess, Connection};
 use serde_json::{json, Value};
@@ -36,6 +37,8 @@ struct Desktop {
     debug_port: u16,
     started: Instant,
     broker_pid: AtomicUsize,
+    candidate: Mutex<Option<Value>>,
+    capturing: AtomicBool,
 }
 
 impl Desktop {
@@ -87,7 +90,10 @@ fn show_main(app: &AppHandle) {
 
 fn make_window(app: &AppHandle, label: &str, monitor: bool) -> Result<WebviewWindow, String> {
     let desktop = app.state::<Desktop>();
-    let page = if monitor {
+    let quick = label == "quick";
+    let page = if quick {
+        "index.html?quick=1"
+    } else if monitor {
         "index.html?monitor=1"
     } else {
         "index.html"
@@ -120,6 +126,14 @@ fn make_window(app: &AppHandle, label: &str, monitor: bool) -> Result<WebviewWin
                 Some("tauri.localhost" | "localhost" | "127.0.0.1")
             ) || url.scheme() == "tauri"
         });
+    if quick {
+        builder = builder
+            .title("Weirdo · 快速任务")
+            .inner_size(680.0, 420.0)
+            .min_inner_size(490.0, 300.0)
+            .always_on_top(true)
+            .skip_taskbar(true);
+    }
     if desktop.debug {
         builder = builder.additional_browser_args(&format!(
             "--remote-debugging-port={} --remote-debugging-address=127.0.0.1",
@@ -131,13 +145,13 @@ fn make_window(app: &AppHandle, label: &str, monitor: bool) -> Result<WebviewWin
     window.on_window_event(move |event| {
         match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
-                if matches!(watched.label(), "main" | "monitor") && !watched.state::<Desktop>().exiting.load(Ordering::Acquire) {
+                if matches!(watched.label(), "main" | "monitor" | "quick") && !watched.state::<Desktop>().exiting.load(Ordering::Acquire) {
                     api.prevent_close();
                     let _ = watched.hide();
                 }
             }
             tauri::WindowEvent::Resized(_) => {
-                let _ = watched.emit("host-event", json!({"type":"window.maximized","payload":{"maximized":watched.is_maximized().unwrap_or(false)}}));
+                let _ = watched.emit_to(watched.label(), "host-event", json!({"type":"window.maximized","payload":{"maximized":watched.is_maximized().unwrap_or(false)}}));
             }
             tauri::WindowEvent::Destroyed => {
                 if let Some(connection) = watched.state::<Desktop>().connections.lock().unwrap().remove(watched.label()) {
@@ -157,6 +171,64 @@ fn show_monitor(app: &AppHandle) -> Result<(), String> {
     };
     window.show().map_err(|e| e.to_string())?;
     window.set_focus().map_err(|e| e.to_string())
+}
+
+fn quick_task(app: &AppHandle, capture: bool) {
+    if let Some(window) = app.get_webview_window("quick") {
+        if window.is_focused().unwrap_or(false) {
+            let _ = window.hide();
+            return;
+        }
+    }
+    let desktop = app.state::<Desktop>();
+    if desktop.capturing.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Capture before changing focus. A slow accessibility provider must not block typing.
+        let candidate = if capture {
+            match tokio::time::timeout(
+                Duration::from_millis(300),
+                tauri::async_runtime::spawn_blocking(semantic::capture),
+            )
+            .await
+            {
+                Ok(Ok(Ok(value))) => value,
+                Ok(Ok(Err(reason))) => json!({"error":reason}),
+                _ => json!({"error":"未及时获取焦点对象，可直接发起任务。"}),
+            }
+        } else {
+            Value::Null
+        };
+        let desktop = app.state::<Desktop>();
+        *desktop.candidate.lock().unwrap() = if candidate.is_null() {
+            None
+        } else {
+            Some(candidate)
+        };
+        let result = (|| -> Result<(), String> {
+            let (window, existing) = match app.get_webview_window("quick") {
+                Some(w) => (w, true),
+                None => (make_window(&app, "quick", false)?, false),
+            };
+            window.unminimize().map_err(|e| e.to_string())?;
+            window.show().map_err(|e| e.to_string())?;
+            window.set_focus().map_err(|e| e.to_string())?;
+            // A new window consumes the pending candidate during bootstrap.
+            if existing {
+                window
+                    .emit_to("quick", "host-event", json!({"type":"quick.open"}))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })();
+        desktop.capturing.store(false, Ordering::Release);
+        if let Err(error) = result {
+            desktop.log(&error);
+            show_main(&app);
+        }
+    });
 }
 
 fn close_interface(app: &AppHandle) {
@@ -197,18 +269,23 @@ async fn host_request(
 ) -> Result<Value, String> {
     let desktop = app.state::<Desktop>();
     match kind.as_str() {
-        "dialog.folder" => {
+        "dialog.folder" | "dialog.file" => {
+            let file = kind == "dialog.file";
             let directory = payload["path"].as_str().map(PathBuf::from);
             let path = tauri::async_runtime::spawn_blocking(move || {
-                let mut picker = app
-                    .dialog()
-                    .file()
-                    .set_parent(&window)
-                    .set_title("打开工作区");
+                let mut picker = app.dialog().file().set_parent(&window).set_title(if file {
+                    "引用文件"
+                } else {
+                    "打开工作区"
+                });
                 if let Some(directory) = directory.filter(|path| path.is_absolute()) {
                     picker = picker.set_directory(directory);
                 }
-                picker.blocking_pick_folder()
+                if file {
+                    picker.blocking_pick_file()
+                } else {
+                    picker.blocking_pick_folder()
+                }
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -236,9 +313,55 @@ async fn host_request(
                 .open_path(path, None::<&str>)
                 .map_err(|e| e.to_string())?;
         }
-        "window.show" => show_main(&app),
+        "window.quick" => quick_task(&app, false),
+        "quick.candidate" if window.label() == "quick" => {
+            // Wakeups without a fresh capture must not replay an earlier window's object.
+            return Ok(desktop
+                .candidate
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(Value::Null));
+        }
+        "context.preview" if window.label() == "quick" => {
+            window.hide().map_err(|e| e.to_string())?;
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            let preview = tokio::time::timeout(
+                Duration::from_secs(3),
+                tauri::async_runtime::spawn_blocking(move || semantic::preview(&payload)),
+            )
+            .await;
+            window.show().map_err(|e| e.to_string())?;
+            window.set_focus().map_err(|e| e.to_string())?;
+            return preview
+                .map_err(|_| "截图超时")?
+                .map_err(|e| e.to_string())?
+                .map(Value::String);
+        }
+        "window.show" => {
+            show_main(&app);
+            if payload["settings"] == true {
+                app.emit_to("main", "host-event", json!({"type":"open.settings"}))
+                    .map_err(|e| e.to_string())?;
+            }
+            if payload["workbench"] == true {
+                app.emit_to("main", "host-event", json!({"type":"open.workbench"}))
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(id) = payload["sessionId"].as_str() {
+                app.emit_to(
+                    "main",
+                    "host-event",
+                    json!({"type":"focus.session","payload":{"sessionId":id}}),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if window.label() == "quick" {
+                window.hide().map_err(|e| e.to_string())?;
+            }
+        }
         "window.hide" | "window.close" => {
-            if matches!(window.label(), "main" | "monitor") {
+            if matches!(window.label(), "main" | "monitor" | "quick") {
                 window.hide()
             } else {
                 window.destroy()
@@ -303,6 +426,30 @@ async fn host_request(
             let response = connection.request(&kind, payload.clone()).await;
             let mut result = match response {
                 Err(error)
+                    if matches!(kind.as_str(), "session.temporary" | "context.sourceMap")
+                        && error.starts_with("Unknown service command:") =>
+                {
+                    if kind == "session.temporary" {
+                        // Older brokers require an existing cwd and the final workspace
+                        // ID on create. A later move races the first sessions.changed.
+                        let id = uuid::Uuid::new_v4().simple().to_string();
+                        let cwd = PathBuf::from(
+                            std::env::var_os("LOCALAPPDATA").ok_or("无法定位本地应用目录。")?,
+                        )
+                        .join("WeirdoTasks")
+                        .join(&id);
+                        std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
+                        connection
+                            .request(
+                                "session.create",
+                                json!({"agentId":payload["agentId"],"cwd":cwd,"workspaceId":format!("task-{id}"),"cols":100,"rows":30}),
+                            )
+                            .await?
+                    } else {
+                        Value::Null
+                    }
+                }
+                Err(error)
                     if kind == "workspace.resolve"
                         && error.starts_with("Unknown service command:") =>
                 {
@@ -355,18 +502,23 @@ async fn host_request(
 
 fn install_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "打开 Weirdo", true, None::<&str>)?;
+    let quick = MenuItem::with_id(app, "quick", "快速任务", true, None::<&str>)?;
     let monitor = MenuItem::with_id(app, "monitor", "Agent 活动监视器", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let keep = MenuItem::with_id(app, "keep", "关闭界面，保留终端", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "停止全部终端并退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &monitor, &separator, &keep, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[&quick, &show, &monitor, &separator, &keep, &quit_item],
+    )?;
     TrayIconBuilder::with_id("weirdo")
         .icon(app.default_window_icon().unwrap().clone())
-        .tooltip("Weirdo · 终端工作台")
+        .tooltip("Weirdo · 任务与会话")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main(app),
+            "quick" => quick_task(app, false),
             "monitor" => {
                 if let Err(error) = show_monitor(app) {
                     app.state::<Desktop>().log(&error);
@@ -453,7 +605,9 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, shortcut, event| {
             if event.state() != ShortcutState::Pressed { return; }
-            if shortcut.matches(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT, Code::KeyW) {
+            if shortcut.matches(Modifiers::CONTROL | Modifiers::ALT, Code::Space) {
+                quick_task(app, true);
+            } else if shortcut.matches(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT, Code::KeyW) {
                 let _ = show_monitor(app);
             } else if let Some(window) = app.get_webview_window("main") {
                 if window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false) { let _ = window.hide(); }
@@ -466,12 +620,16 @@ fn main() {
             let mut broker_path = resource_dir.join("Weirdo.Broker.exe");
             if !broker_path.exists() { broker_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist/native-broker/Weirdo.Broker.exe"); }
             let broker = BrokerProcess::initialize(broker_path, data.as_deref()).map_err(std::io::Error::other)?;
-            app.manage(Desktop { broker, connections: Mutex::new(HashMap::new()), connect_lock: tokio::sync::Mutex::new(()), exiting: AtomicBool::new(false), next_window: AtomicUsize::new(1), theme: Mutex::new(Theme::Dark), debug, debug_port, started, broker_pid: AtomicUsize::new(0) });
+            app.manage(Desktop { broker, connections: Mutex::new(HashMap::new()), connect_lock: tokio::sync::Mutex::new(()), exiting: AtomicBool::new(false), next_window: AtomicUsize::new(1), theme: Mutex::new(Theme::Dark), debug, debug_port, started, broker_pid: AtomicUsize::new(0), candidate: Mutex::new(None), capturing: AtomicBool::new(false) });
             make_window(app.handle(), "main", false).map_err(std::io::Error::other)?;
             install_tray(app.handle())?;
             let shortcuts = [Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyW), Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT), Code::KeyW)];
             if app.config().identifier == "app.weirdo.desktop" {
                 if let Err(error) = app.global_shortcut().register_multiple(shortcuts) { app.state::<Desktop>().log(&format!("全局快捷键注册失败。{error}")); }
+                if let Err(error) = app.global_shortcut().register(Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space)) {
+                    app.state::<Desktop>().log(&format!("快速任务快捷键注册失败。{error}"));
+                    let _ = app.notification().builder().title("Weirdo").body("Ctrl + Alt + Space 不可用，可从托盘打开快速任务。").show();
+                }
             }
             let updater_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {

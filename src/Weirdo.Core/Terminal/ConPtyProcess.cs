@@ -136,7 +136,13 @@ internal sealed class ConPtyProcess : IDisposable
         var bytes = Encoding.UTF8.GetBytes(text);
         lock (_writeLock)
         {
-            if (_input is null || Volatile.Read(ref _terminated) != 0) throw new InvalidOperationException("Terminal has exited.");
+            if (_input is null || Volatile.Read(ref _terminated) != 0)
+            {
+                // DECSET 1004 can trigger an automatic focus report while ConPTY
+                // is draining its final output, before the UI receives terminal.exit.
+                if (text is "\u001b[I" or "\u001b[O") return;
+                throw new InvalidOperationException("Terminal has exited.");
+            }
             _input.Write(bytes);
             _input.Flush();
         }

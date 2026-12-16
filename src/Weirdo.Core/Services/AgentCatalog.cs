@@ -77,11 +77,18 @@ public sealed class AgentCatalog
         }
     }
 
-    public LaunchSpec Resolve(SessionRequest request)
+    public LaunchSpec Resolve(SessionRequest request, string? initialPrompt = null)
     {
         var cwd = Path.GetFullPath(request.Cwd);
         if (!Directory.Exists(cwd)) throw new DirectoryNotFoundException($"Workspace folder does not exist: {cwd}");
         var profile = List().Find(p => p.Id == request.AgentId) ?? throw new ArgumentException("The selected Agent profile no longer exists.");
+        if (initialPrompt is not null)
+        {
+            if (profile.Kind is not ("claude" or "codex" or "gemini"))
+                throw new ArgumentException("请使用 Claude、Codex 或 Gemini 启动任务。Shell 和自定义命令请手动输入。");
+            if (request.NativeSessionId is not null || string.IsNullOrWhiteSpace(initialPrompt) || initialPrompt.Contains('\0'))
+                throw new ArgumentException("初始提示仅适用于新任务，不能为空或包含 NUL 字符。");
+        }
         var environment = CommandResolver.InheritedEnvironment();
         environment["TERM"] = "xterm-256color";
         environment["COLORTERM"] = "truecolor";
@@ -106,6 +113,13 @@ public sealed class AgentCatalog
         var (executable, tail) = CommandResolver.SplitCommand(command);
         var path = CommandResolver.FindExecutable(executable, environment);
         if (path is null) throw new FileNotFoundException($"'{executable}' was not found. Install the official CLI or edit this Agent's command in Settings.");
+        if (initialPrompt is not null)
+        {
+            var sessionOption = profile.Kind == "codex" ? "resume|fork" : "--session-id|--session-file|--resume|-r|--continue|-c";
+            if (Regex.IsMatch(tail, $@"(?:^|\s)""?(?:{sessionOption}|--)""?(?:\s|=|$)"))
+                throw new ArgumentException("启动新任务时，请移除 Agent 命令中的会话参数或参数分隔符 --。");
+            (path, tail) = CommandResolver.NativeTaskCommand(path, tail, profile.Kind, environment);
+        }
         var sessionId = request.NativeSessionId;
         if (sessionId is not null && !Guid.TryParse(sessionId, out _)) throw new ArgumentException("The native session ID must be a UUID.");
         string additionalArguments = "";
@@ -136,7 +150,7 @@ public sealed class AgentCatalog
             environment["ANTHROPIC_MODEL"] = selectedModel;
             if (selectedModel is not ("default" or "sonnet" or "opus" or "haiku" or "opusplan" or "fable"))
                 environment.TryAdd("ANTHROPIC_CUSTOM_MODEL_OPTION", selectedModel);
-            if (ClaudeModelOptions.IsNativeCommand(command))
+            if (initialPrompt is not null || ClaudeModelOptions.IsNativeCommand(command))
             {
                 tail = ClaudeModelOptions.AddArguments(tail, "--model " + CommandResolver.QuoteWindows(selectedModel) + additionalArguments);
                 additionalArguments = "";
@@ -155,6 +169,14 @@ public sealed class AgentCatalog
             // Native applications own their Windows argument parsing and process identity.
             // For shell expressions, explicitly select powershell.exe/pwsh.exe -Command.
             commandLine = CommandResolver.QuoteWindows(path) + (string.IsNullOrWhiteSpace(tail) ? "" : " " + tail) + additionalArguments;
+            if (initialPrompt is not null)
+            {
+                // Keep option-like text in a single data argument, including newlines.
+                commandLine += profile.Kind == "gemini"
+                    ? " --prompt-interactive=" + CommandResolver.QuoteWindows(initialPrompt)
+                    : " -- " + CommandResolver.QuoteWindows(initialPrompt);
+                if (commandLine.Length >= 32767) throw new ArgumentException("任务与引用超出 Windows 命令行长度限制，请缩短正文。");
+            }
         }
         else if ((string.IsNullOrWhiteSpace(tail) || (profile.Id == "codex" && tail == "--no-daemon")) && Path.GetExtension(path).ToLowerInvariant() is ".cmd" or ".bat")
         {
